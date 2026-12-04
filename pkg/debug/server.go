@@ -20,6 +20,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	pkg "github.com/flant/shell-operator/pkg"
+	"github.com/flant/shell-operator/pkg/endpoint"
 	utils "github.com/flant/shell-operator/pkg/utils/file"
 	json "github.com/flant/shell-operator/pkg/utils/json"
 	structuredLogger "github.com/flant/shell-operator/pkg/utils/structured-logger"
@@ -29,6 +30,7 @@ type Server struct {
 	Prefix     string
 	SocketPath string
 	HttpAddr   string
+	TCPConfig  endpoint.TCPConfig
 
 	Router chi.Router
 
@@ -112,7 +114,7 @@ func (s *Server) Init() error {
 
 		go func() {
 			defer close(httpDone)
-			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := s.TCPConfig.ListenAndServe(httpSrv); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				s.logger.Error("Debug HTTP server stopped with error", log.Err(err))
 			}
 		}()
