@@ -16,18 +16,25 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 
 	pkg "github.com/flant/shell-operator/pkg"
+	"github.com/flant/shell-operator/pkg/endpoint"
 )
 
 type baseHTTPServer struct {
 	router chi.Router
 
-	address string
-	port    string
+	tcpConfig endpoint.TCPConfig
+	address   string
+	port      string
 
 	mu     sync.Mutex
 	srv    *http.Server
 	doneCh chan struct{}
 	logger *log.Logger
+}
+
+// SetTCPConfig configures the API listener before Start.
+func (bhs *baseHTTPServer) SetTCPConfig(cfg endpoint.TCPConfig) {
+	bhs.tcpConfig = cfg
 }
 
 // Start runs the http server in a background goroutine. It returns
@@ -53,7 +60,7 @@ func (bhs *baseHTTPServer) Start(_ context.Context) {
 
 	go func() {
 		defer close(doneCh)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := bhs.tcpConfig.ListenAndServe(srv); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("base http server stopped with error", log.Err(err))
 		}
 	}()

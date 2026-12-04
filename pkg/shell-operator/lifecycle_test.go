@@ -20,6 +20,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +33,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
+
+	"github.com/flant/shell-operator/pkg/endpoint"
 )
 
 // pickFreePort returns an OS-assigned free TCP port as a string. The listener
@@ -197,4 +202,76 @@ func TestStartIsIdempotent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	require.NoError(t, op.Shutdown(ctx))
+}
+
+func TestProtectedTCPListeners(t *testing.T) {
+	fixture := httptest.NewTLSServer(http.NotFoundHandler())
+	defer fixture.Close()
+	cfg := endpoint.TCPConfig{
+		TLSConfig: fixture.TLS,
+		Middleware: func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Test-Access") != "allow" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				next.ServeHTTP(w, r)
+			})
+		},
+	}
+	// Unix socket paths have a platform-specific length limit.
+	dir, err := os.MkdirTemp("/tmp", "so-")
+	require.NoError(t, err)
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "debug.sock")
+	debugAddr := net.JoinHostPort("127.0.0.1", pickFreePort(t))
+	dbg, err := RunDefaultDebugServerWithTCPConfig(socket, debugAddr, log.NewNop(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, dbg.Shutdown(context.Background())) })
+	apiPort := pickFreePort(t)
+	api := newBaseHTTPServer("127.0.0.1", apiPort, log.NewNop())
+	api.SetTCPConfig(cfg)
+	api.Start(t.Context())
+	t.Cleanup(func() { assert.NoError(t, api.Shutdown(context.Background())) })
+
+	for _, path := range []string{debugAddr + "/", net.JoinHostPort("127.0.0.1", apiPort) + "/discovery"} {
+		req, err := http.NewRequest(http.MethodGet, "https://"+path, nil)
+		require.NoError(t, err)
+		client := fixture.Client()
+		require.Eventually(t, func() bool {
+			resp, err := client.Do(req)
+			if err != nil {
+				return false
+			}
+			resp.Body.Close()
+			return resp.StatusCode == http.StatusForbidden
+		}, 3*time.Second, 10*time.Millisecond)
+		req.Header.Set("X-Test-Access", "allow")
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		resp, err = http.Get("http://" + path)
+		require.NoError(t, err)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	}
+
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}
+	defer transport.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: transport}).Get("http://unix/")
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	require.NoError(t, api.Shutdown(t.Context()))
+	require.NoError(t, dbg.Shutdown(t.Context()))
+	require.NoFileExists(t, socket)
+	for _, addr := range []string{debugAddr, net.JoinHostPort("127.0.0.1", apiPort)} {
+		listener, err := net.Listen("tcp", addr)
+		require.NoError(t, err)
+		require.NoError(t, listener.Close())
+	}
 }
