@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -44,7 +45,7 @@ func (bhs *baseHTTPServer) SetTCPConfig(cfg endpoint.TCPConfig) {
 // is not used for shutdown anymore — see Shutdown.
 func (bhs *baseHTTPServer) Start(_ context.Context) {
 	srv := &http.Server{
-		Addr:         bhs.address + ":" + bhs.port,
+		Addr:         net.JoinHostPort(strings.TrimSuffix(strings.TrimPrefix(bhs.address, "["), "]"), bhs.port),
 		Handler:      bhs.router,
 		ReadTimeout:  90 * time.Second,
 		WriteTimeout: 90 * time.Second,
