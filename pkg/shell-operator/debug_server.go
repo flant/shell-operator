@@ -9,9 +9,9 @@ import (
 
 	"github.com/deckhouse/deckhouse/pkg/log"
 
+	"github.com/flant/shell-operator/pkg/api"
 	"github.com/flant/shell-operator/pkg/config"
 	"github.com/flant/shell-operator/pkg/debug"
-	"github.com/flant/shell-operator/pkg/endpoint"
 	"github.com/flant/shell-operator/pkg/task/dump"
 )
 
@@ -21,11 +21,11 @@ var snapshotRe = regexp.MustCompile(`/hook/(.*)/snapshots.*`)
 // RunDefaultDebugServer initialized and run default debug server on unix and http sockets
 // This method is also used in addon-operator
 func RunDefaultDebugServer(unixSocket, httpServerAddress string, logger *log.Logger) (*debug.Server, error) {
-	return RunDefaultDebugServerWithTCPConfig(unixSocket, httpServerAddress, logger, endpoint.TCPConfig{})
+	return RunDefaultDebugServerWithTCPConfig(unixSocket, httpServerAddress, logger, api.TCPConfig{})
 }
 
 // RunDefaultDebugServerWithTCPConfig applies the configuration only to the TCP listener.
-func RunDefaultDebugServerWithTCPConfig(unixSocket, httpServerAddress string, logger *log.Logger, cfg endpoint.TCPConfig) (*debug.Server, error) {
+func RunDefaultDebugServerWithTCPConfig(unixSocket, httpServerAddress string, logger *log.Logger, cfg api.TCPConfig) (*debug.Server, error) {
 	dbgSrv := debug.NewServer("/debug", unixSocket, httpServerAddress, logger)
 
 	dbgSrv.TCPConfig = cfg

@@ -1,26 +1,10 @@
-// Package endpoint configures HTTP servers exposed over TCP.
-package endpoint
+package api
 
 import (
 	"crypto/tls"
 	"net/http"
 	"time"
 )
-
-// Access is what a route requires from its caller.
-type Access string
-
-const (
-	// AccessDebug covers introspection: runtime profiles, route listings, queues, hooks and status.
-	AccessDebug Access = "debug"
-	// AccessMetrics covers Prometheus metrics.
-	AccessMetrics Access = "metrics"
-)
-
-// Authorizer admits only the requests that hold an access.
-type Authorizer interface {
-	Require(access Access) func(http.Handler) http.Handler
-}
 
 // TCPConfig configures a TCP listener. Its zero value serves plain HTTP and protects no route.
 type TCPConfig struct {

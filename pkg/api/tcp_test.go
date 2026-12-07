@@ -1,4 +1,4 @@
-package endpoint
+package api
 
 import (
 	"crypto/tls"

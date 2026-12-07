@@ -34,7 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
-	"github.com/flant/shell-operator/pkg/endpoint"
+	"github.com/flant/shell-operator/pkg/api"
 )
 
 // pickFreePort returns an OS-assigned free TCP port as a string. The listener
@@ -207,7 +207,7 @@ func TestStartIsIdempotent(t *testing.T) {
 // accessHeader admits a request whose X-Test-Access header names the access that the route requires.
 type accessHeader struct{}
 
-func (accessHeader) Require(access endpoint.Access) func(http.Handler) http.Handler {
+func (accessHeader) Require(access api.Access) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("X-Test-Access") != string(access) {
@@ -222,7 +222,7 @@ func (accessHeader) Require(access endpoint.Access) func(http.Handler) http.Hand
 func TestProtectedTCPListeners(t *testing.T) {
 	fixture := httptest.NewTLSServer(http.NotFoundHandler())
 	defer fixture.Close()
-	cfg := endpoint.TCPConfig{TLSConfig: fixture.TLS, Authorizer: accessHeader{}}
+	cfg := api.TCPConfig{TLSConfig: fixture.TLS, Authorizer: accessHeader{}}
 	// Unix socket paths have a platform-specific length limit.
 	dir, err := os.MkdirTemp("/tmp", "so-")
 	require.NoError(t, err)
@@ -237,13 +237,13 @@ func TestProtectedTCPListeners(t *testing.T) {
 	apiAddr := net.JoinHostPort("127.0.0.1", pickFreePort(t))
 	_, apiPort, err := net.SplitHostPort(apiAddr)
 	require.NoError(t, err)
-	api := newBaseHTTPServer("127.0.0.1", apiPort, log.NewNop())
-	api.RegisterRoute(http.MethodGet, "/healthz", ok)
-	api.RegisterProtectedRoute(endpoint.AccessMetrics, http.MethodGet, "/metrics", ok)
+	apiServer := newBaseHTTPServer("127.0.0.1", apiPort, log.NewNop())
+	apiServer.RegisterRoute(http.MethodGet, "/healthz", ok)
+	apiServer.RegisterProtectedRoute(api.AccessMetrics, http.MethodGet, "/metrics", ok)
 	// Routes are registered before the listener is configured, as the operator does.
-	api.SetTCPConfig(cfg)
-	api.Start(t.Context())
-	t.Cleanup(func() { assert.NoError(t, api.Shutdown(context.Background())) })
+	apiServer.SetTCPConfig(cfg)
+	apiServer.Start(t.Context())
+	t.Cleanup(func() { assert.NoError(t, apiServer.Shutdown(context.Background())) })
 
 	client := fixture.Client()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -275,17 +275,17 @@ func TestProtectedTCPListeners(t *testing.T) {
 	for _, route := range []struct {
 		address string
 		// access is empty for a route that is open to any caller.
-		access endpoint.Access
+		access api.Access
 		status int
 	}{
 		{address: apiAddr + "/healthz", status: http.StatusOK},
-		{address: apiAddr + "/metrics", access: endpoint.AccessMetrics, status: http.StatusOK},
-		{address: apiAddr + "/discovery", access: endpoint.AccessDebug, status: http.StatusOK},
-		{address: apiAddr + "/debug/pprof/", access: endpoint.AccessDebug, status: http.StatusOK},
-		{address: apiAddr + "/debug/pprof?debug=1", access: endpoint.AccessDebug, status: http.StatusMovedPermanently},
-		{address: debugAddr + "/", access: endpoint.AccessDebug, status: http.StatusOK},
+		{address: apiAddr + "/metrics", access: api.AccessMetrics, status: http.StatusOK},
+		{address: apiAddr + "/discovery", access: api.AccessDebug, status: http.StatusOK},
+		{address: apiAddr + "/debug/pprof/", access: api.AccessDebug, status: http.StatusOK},
+		{address: apiAddr + "/debug/pprof?debug=1", access: api.AccessDebug, status: http.StatusMovedPermanently},
+		{address: debugAddr + "/", access: api.AccessDebug, status: http.StatusOK},
 	} {
-		for _, access := range []endpoint.Access{"", endpoint.AccessDebug, endpoint.AccessMetrics} {
+		for _, access := range []api.Access{"", api.AccessDebug, api.AccessMetrics} {
 			want := http.StatusForbidden
 			if route.access == "" || route.access == access {
 				want = route.status
@@ -293,7 +293,7 @@ func TestProtectedTCPListeners(t *testing.T) {
 			assert.Equalf(t, want, get("https", route.address, string(access)).StatusCode, "GET %s with access %q", route.address, access)
 		}
 	}
-	redirect := get("https", apiAddr+"/debug/pprof?debug=1", string(endpoint.AccessDebug))
+	redirect := get("https", apiAddr+"/debug/pprof?debug=1", string(api.AccessDebug))
 	assert.Equal(t, "pprof/?debug=1", redirect.Header.Get("Location"))
 
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -305,7 +305,7 @@ func TestProtectedTCPListeners(t *testing.T) {
 	resp.Body.Close()
 	assert.Equal(t, http.StatusOK, resp.StatusCode, "the Unix socket is not protected")
 
-	require.NoError(t, api.Shutdown(t.Context()))
+	require.NoError(t, apiServer.Shutdown(t.Context()))
 	require.NoError(t, dbg.Shutdown(t.Context()))
 	require.NoFileExists(t, socket)
 	for _, addr := range []string{debugAddr, apiAddr} {

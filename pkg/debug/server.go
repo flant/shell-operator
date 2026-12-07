@@ -20,7 +20,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	pkg "github.com/flant/shell-operator/pkg"
-	"github.com/flant/shell-operator/pkg/endpoint"
+	"github.com/flant/shell-operator/pkg/api"
 	utils "github.com/flant/shell-operator/pkg/utils/file"
 	json "github.com/flant/shell-operator/pkg/utils/json"
 	structuredLogger "github.com/flant/shell-operator/pkg/utils/structured-logger"
@@ -30,7 +30,7 @@ type Server struct {
 	Prefix     string
 	SocketPath string
 	HttpAddr   string
-	TCPConfig  endpoint.TCPConfig
+	TCPConfig  api.TCPConfig
 
 	Router chi.Router
 
@@ -104,7 +104,7 @@ func (s *Server) Init() error {
 		httpSrv := &http.Server{
 			Addr: s.HttpAddr,
 			// Every route of the TCP listener requires debug access. The Unix socket serves them as is.
-			Handler: s.TCPConfig.Require(endpoint.AccessDebug)(s.Router),
+			Handler: s.TCPConfig.Require(api.AccessDebug)(s.Router),
 		}
 		httpDone := make(chan struct{})
 

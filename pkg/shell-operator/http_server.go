@@ -18,13 +18,13 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 
 	pkg "github.com/flant/shell-operator/pkg"
-	"github.com/flant/shell-operator/pkg/endpoint"
+	"github.com/flant/shell-operator/pkg/api"
 )
 
 type baseHTTPServer struct {
 	router chi.Router
 
-	tcpConfig endpoint.TCPConfig
+	tcpConfig api.TCPConfig
 	address   string
 	port      string
 
@@ -35,7 +35,7 @@ type baseHTTPServer struct {
 }
 
 // SetTCPConfig configures the API listener before Start.
-func (bhs *baseHTTPServer) SetTCPConfig(cfg endpoint.TCPConfig) {
+func (bhs *baseHTTPServer) SetTCPConfig(cfg api.TCPConfig) {
 	bhs.tcpConfig = cfg
 }
 
@@ -113,7 +113,7 @@ func (bhs *baseHTTPServer) serverLogger() *log.Logger {
 
 // require protects a route with the access.
 // Routes are registered before SetTCPConfig, so the Authorizer is read when a request arrives.
-func (bhs *baseHTTPServer) require(access endpoint.Access) func(http.Handler) http.Handler {
+func (bhs *baseHTTPServer) require(access api.Access) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			bhs.tcpConfig.Require(access)(next).ServeHTTP(w, r)
@@ -127,7 +127,7 @@ func (bhs *baseHTTPServer) RegisterRoute(method, pattern string, h http.HandlerF
 }
 
 // RegisterProtectedRoute registers a route that requires the access from its caller.
-func (bhs *baseHTTPServer) RegisterProtectedRoute(access endpoint.Access, method, pattern string, h http.HandlerFunc) {
+func (bhs *baseHTTPServer) RegisterProtectedRoute(access api.Access, method, pattern string, h http.HandlerFunc) {
 	registerRoute(bhs.router.With(bhs.require(access)), method, pattern, h)
 }
 
@@ -153,7 +153,7 @@ func newBaseHTTPServer(address, port string, logger *log.Logger) *baseHTTPServer
 	}
 
 	srv.router.Group(func(r chi.Router) {
-		r.Use(srv.require(endpoint.AccessDebug))
+		r.Use(srv.require(api.AccessDebug))
 
 		r.Mount("/debug", middleware.Profiler())
 		r.Get("/debug", redirectToProfilerIndex("debug/pprof/"))
@@ -201,7 +201,7 @@ func (bhs *baseHTTPServer) listRoutes(writer http.ResponseWriter, _ *http.Reques
 
 func registerRootRoute(op *ShellOperator) {
 	port := op.APIServer.port
-	op.APIServer.RegisterProtectedRoute(endpoint.AccessDebug, http.MethodGet, "/", func(writer http.ResponseWriter, _ *http.Request) {
+	op.APIServer.RegisterProtectedRoute(api.AccessDebug, http.MethodGet, "/", func(writer http.ResponseWriter, _ *http.Request) {
 		_, _ = fmt.Fprintf(writer, `<html>
   <head><title>Shell operator</title></head>
   <body>

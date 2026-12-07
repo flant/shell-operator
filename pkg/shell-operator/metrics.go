@@ -18,7 +18,7 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/flant/shell-operator/pkg/endpoint"
+	"github.com/flant/shell-operator/pkg/api"
 	"github.com/flant/shell-operator/pkg/metrics"
 )
 
@@ -30,7 +30,7 @@ func (op *ShellOperator) setupMetricStorage(kubeEventsManagerLabels []string) er
 		return fmt.Errorf("register operator metrics: %w", err)
 	}
 
-	op.APIServer.RegisterProtectedRoute(endpoint.AccessMetrics, http.MethodGet, "/metrics", op.MetricStorage.Handler().ServeHTTP)
+	op.APIServer.RegisterProtectedRoute(api.AccessMetrics, http.MethodGet, "/metrics", op.MetricStorage.Handler().ServeHTTP)
 
 	return nil
 }
@@ -38,5 +38,5 @@ func (op *ShellOperator) setupMetricStorage(kubeEventsManagerLabels []string) er
 // setupHookMetricStorage creates and initializes metrics storage for hook metrics.
 // If HookMetricStorage is already set via options, it uses that; otherwise creates a new one.
 func (op *ShellOperator) setupHookMetricStorage() {
-	op.APIServer.RegisterProtectedRoute(endpoint.AccessMetrics, http.MethodGet, "/metrics/hooks", op.HookMetricStorage.Handler().ServeHTTP)
+	op.APIServer.RegisterProtectedRoute(api.AccessMetrics, http.MethodGet, "/metrics/hooks", op.HookMetricStorage.Handler().ServeHTTP)
 }
