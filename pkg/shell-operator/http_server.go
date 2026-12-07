@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -110,63 +111,97 @@ func (bhs *baseHTTPServer) serverLogger() *log.Logger {
 	return log.NewLogger()
 }
 
-// RegisterRoute register http.HandlerFunc
+// require protects a route with the access.
+// Routes are registered before SetTCPConfig, so the Authorizer is read when a request arrives.
+func (bhs *baseHTTPServer) require(access endpoint.Access) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			bhs.tcpConfig.Require(access)(next).ServeHTTP(w, r)
+		})
+	}
+}
+
+// RegisterRoute registers a route that is open to any caller.
 func (bhs *baseHTTPServer) RegisterRoute(method, pattern string, h http.HandlerFunc) {
+	registerRoute(bhs.router, method, pattern, h)
+}
+
+// RegisterProtectedRoute registers a route that requires the access from its caller.
+func (bhs *baseHTTPServer) RegisterProtectedRoute(access endpoint.Access, method, pattern string, h http.HandlerFunc) {
+	registerRoute(bhs.router.With(bhs.require(access)), method, pattern, h)
+}
+
+func registerRoute(router chi.Router, method, pattern string, h http.HandlerFunc) {
 	switch method {
 	case http.MethodGet:
-		bhs.router.Get(pattern, h)
-
+		router.Get(pattern, h)
 	case http.MethodPost:
-		bhs.router.Post(pattern, h)
-
+		router.Post(pattern, h)
 	case http.MethodPut:
-		bhs.router.Put(pattern, h)
-
+		router.Put(pattern, h)
 	case http.MethodDelete:
-		bhs.router.Delete(pattern, h)
+		router.Delete(pattern, h)
 	}
 }
 
 func newBaseHTTPServer(address, port string, logger *log.Logger) *baseHTTPServer {
-	router := chi.NewRouter()
-
-	router.Mount("/debug", middleware.Profiler())
-
-	router.Get("/discovery", func(writer http.ResponseWriter, _ *http.Request) {
-		buf := bytes.NewBuffer(nil)
-		walkFn := func(method string, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
-			if strings.HasPrefix(route, "/debug/") {
-				return nil
-			}
-			_, _ = fmt.Fprintf(buf, "%s %s\n", method, route)
-			return nil
-		}
-
-		err := chi.Walk(router, walkFn)
-		if err != nil {
-			writer.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-
-		buf.WriteString("GET /debug/pprof/*\n")
-
-		writer.WriteHeader(http.StatusOK)
-		_, _ = writer.Write(buf.Bytes())
-	})
-
 	srv := &baseHTTPServer{
-		router:  router,
+		router:  chi.NewRouter(),
 		address: address,
 		port:    port,
 		logger:  logger,
 	}
 
+	srv.router.Group(func(r chi.Router) {
+		r.Use(srv.require(endpoint.AccessDebug))
+
+		r.Mount("/debug", middleware.Profiler())
+		r.Get("/debug", redirectToProfilerIndex("debug/pprof/"))
+		r.Get("/debug/", redirectToProfilerIndex("pprof/"))
+		r.Get("/debug/pprof", redirectToProfilerIndex("pprof/"))
+
+		r.Get("/discovery", srv.listRoutes)
+	})
+
 	return srv
+}
+
+// Relative Location preserves the query and the URL prefix of a reverse proxy.
+func redirectToProfilerIndex(relativePath string) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		location := url.URL{Path: relativePath, RawQuery: request.URL.RawQuery}
+		writer.Header().Set("Location", location.String())
+		writer.WriteHeader(http.StatusMovedPermanently)
+	}
+}
+
+// listRoutes lists every route of the API listener as plain text.
+// Profiler entry points and profiles are collapsed into a single line.
+func (bhs *baseHTTPServer) listRoutes(writer http.ResponseWriter, _ *http.Request) {
+	buf := bytes.NewBuffer(nil)
+	walkFn := func(method string, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		if route == "/debug" || strings.HasPrefix(route, "/debug/") {
+			return nil
+		}
+		_, _ = fmt.Fprintf(buf, "%s %s\n", method, route)
+		return nil
+	}
+
+	err := chi.Walk(bhs.router, walkFn)
+	if err != nil {
+		writer.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	buf.WriteString("GET /debug/pprof/*\n")
+
+	writer.WriteHeader(http.StatusOK)
+	_, _ = writer.Write(buf.Bytes())
 }
 
 func registerRootRoute(op *ShellOperator) {
 	port := op.APIServer.port
-	op.APIServer.RegisterRoute(http.MethodGet, "/", func(writer http.ResponseWriter, _ *http.Request) {
+	op.APIServer.RegisterProtectedRoute(endpoint.AccessDebug, http.MethodGet, "/", func(writer http.ResponseWriter, _ *http.Request) {
 		_, _ = fmt.Fprintf(writer, `<html>
   <head><title>Shell operator</title></head>
   <body>

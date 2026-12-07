@@ -204,21 +204,25 @@ func TestStartIsIdempotent(t *testing.T) {
 	require.NoError(t, op.Shutdown(ctx))
 }
 
+// accessHeader admits a request whose X-Test-Access header names the access that the route requires.
+type accessHeader struct{}
+
+func (accessHeader) Require(access endpoint.Access) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Test-Access") != string(access) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 func TestProtectedTCPListeners(t *testing.T) {
 	fixture := httptest.NewTLSServer(http.NotFoundHandler())
 	defer fixture.Close()
-	cfg := endpoint.TCPConfig{
-		TLSConfig: fixture.TLS,
-		Middleware: func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("X-Test-Access") != "allow" {
-					w.WriteHeader(http.StatusForbidden)
-					return
-				}
-				next.ServeHTTP(w, r)
-			})
-		},
-	}
+	cfg := endpoint.TCPConfig{TLSConfig: fixture.TLS, Authorizer: accessHeader{}}
 	// Unix socket paths have a platform-specific length limit.
 	dir, err := os.MkdirTemp("/tmp", "so-")
 	require.NoError(t, err)
@@ -228,34 +232,69 @@ func TestProtectedTCPListeners(t *testing.T) {
 	dbg, err := RunDefaultDebugServerWithTCPConfig(socket, debugAddr, log.NewNop(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, dbg.Shutdown(context.Background())) })
-	apiPort := pickFreePort(t)
+
+	ok := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
+	apiAddr := net.JoinHostPort("127.0.0.1", pickFreePort(t))
+	_, apiPort, err := net.SplitHostPort(apiAddr)
+	require.NoError(t, err)
 	api := newBaseHTTPServer("127.0.0.1", apiPort, log.NewNop())
+	api.RegisterRoute(http.MethodGet, "/healthz", ok)
+	api.RegisterProtectedRoute(endpoint.AccessMetrics, http.MethodGet, "/metrics", ok)
+	// Routes are registered before the listener is configured, as the operator does.
 	api.SetTCPConfig(cfg)
 	api.Start(t.Context())
 	t.Cleanup(func() { assert.NoError(t, api.Shutdown(context.Background())) })
 
-	for _, path := range []string{debugAddr + "/", net.JoinHostPort("127.0.0.1", apiPort) + "/discovery"} {
-		req, err := http.NewRequest(http.MethodGet, "https://"+path, nil)
+	client := fixture.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	get := func(scheme, address, access string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, scheme+"://"+address, nil)
 		require.NoError(t, err)
-		client := fixture.Client()
+		if access != "" {
+			req.Header.Set("X-Test-Access", access)
+		}
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		// A drained connection is reused, so no unused connection delays the shutdown.
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp
+	}
+	for _, address := range []string{debugAddr, apiAddr} {
 		require.Eventually(t, func() bool {
-			resp, err := client.Do(req)
+			conn, err := net.Dial("tcp", address)
 			if err != nil {
 				return false
 			}
-			resp.Body.Close()
-			return resp.StatusCode == http.StatusForbidden
+			return conn.Close() == nil
 		}, 3*time.Second, 10*time.Millisecond)
-		req.Header.Set("X-Test-Access", "allow")
-		resp, err := client.Do(req)
-		require.NoError(t, err)
-		resp.Body.Close()
-		assert.Equal(t, http.StatusOK, resp.StatusCode)
-		resp, err = http.Get("http://" + path)
-		require.NoError(t, err)
-		resp.Body.Close()
-		assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		assert.Equal(t, http.StatusBadRequest, get("http", address+"/", "").StatusCode, "plain HTTP on a TLS listener")
 	}
+
+	for _, route := range []struct {
+		address string
+		// access is empty for a route that is open to any caller.
+		access endpoint.Access
+		status int
+	}{
+		{address: apiAddr + "/healthz", status: http.StatusOK},
+		{address: apiAddr + "/metrics", access: endpoint.AccessMetrics, status: http.StatusOK},
+		{address: apiAddr + "/discovery", access: endpoint.AccessDebug, status: http.StatusOK},
+		{address: apiAddr + "/debug/pprof/", access: endpoint.AccessDebug, status: http.StatusOK},
+		{address: apiAddr + "/debug/pprof?debug=1", access: endpoint.AccessDebug, status: http.StatusMovedPermanently},
+		{address: debugAddr + "/", access: endpoint.AccessDebug, status: http.StatusOK},
+	} {
+		for _, access := range []endpoint.Access{"", endpoint.AccessDebug, endpoint.AccessMetrics} {
+			want := http.StatusForbidden
+			if route.access == "" || route.access == access {
+				want = route.status
+			}
+			assert.Equalf(t, want, get("https", route.address, string(access)).StatusCode, "GET %s with access %q", route.address, access)
+		}
+	}
+	redirect := get("https", apiAddr+"/debug/pprof?debug=1", string(endpoint.AccessDebug))
+	assert.Equal(t, "pprof/?debug=1", redirect.Header.Get("Location"))
 
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
@@ -264,12 +303,12 @@ func TestProtectedTCPListeners(t *testing.T) {
 	resp, err := (&http.Client{Transport: transport}).Get("http://unix/")
 	require.NoError(t, err)
 	resp.Body.Close()
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, http.StatusOK, resp.StatusCode, "the Unix socket is not protected")
 
 	require.NoError(t, api.Shutdown(t.Context()))
 	require.NoError(t, dbg.Shutdown(t.Context()))
 	require.NoFileExists(t, socket)
-	for _, addr := range []string{debugAddr, net.JoinHostPort("127.0.0.1", apiPort)} {
+	for _, addr := range []string{debugAddr, apiAddr} {
 		listener, err := net.Listen("tcp", addr)
 		require.NoError(t, err)
 		require.NoError(t, listener.Close())
