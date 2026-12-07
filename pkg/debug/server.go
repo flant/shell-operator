@@ -101,10 +101,13 @@ func (s *Server) Init() error {
 	}()
 
 	if s.HttpAddr != "" {
+		// Every route of the TCP listener requires debug access. The Unix socket serves them as is.
+		requireDebug := s.TCPConfig.Require(api.AccessDebug)
+		protectedRouter := requireDebug(s.Router)
+
 		httpSrv := &http.Server{
-			Addr: s.HttpAddr,
-			// Every route of the TCP listener requires debug access. The Unix socket serves them as is.
-			Handler: s.TCPConfig.Require(api.AccessDebug)(s.Router),
+			Addr:    s.HttpAddr,
+			Handler: protectedRouter,
 		}
 		httpDone := make(chan struct{})
 

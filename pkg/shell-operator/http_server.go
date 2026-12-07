@@ -116,7 +116,9 @@ func (bhs *baseHTTPServer) serverLogger() *log.Logger {
 func (bhs *baseHTTPServer) require(access api.Access) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			bhs.tcpConfig.Require(access)(next).ServeHTTP(w, r)
+			requireAccess := bhs.tcpConfig.Require(access)
+			protected := requireAccess(next)
+			protected.ServeHTTP(w, r)
 		})
 	}
 }
