@@ -21,14 +21,14 @@ var snapshotRe = regexp.MustCompile(`/hook/(.*)/snapshots.*`)
 // RunDefaultDebugServer initialized and run default debug server on unix and http sockets
 // This method is also used in addon-operator
 func RunDefaultDebugServer(unixSocket, httpServerAddress string, logger *log.Logger) (*debug.Server, error) {
-	return RunDefaultDebugServerWithTCPConfig(unixSocket, httpServerAddress, logger, api.TCPConfig{})
+	return RunDefaultDebugServerWithTCPListeners(unixSocket, httpServerAddress, logger, nil)
 }
 
-// RunDefaultDebugServerWithTCPConfig applies the configuration only to the TCP listener.
-func RunDefaultDebugServerWithTCPConfig(unixSocket, httpServerAddress string, logger *log.Logger, cfg api.TCPConfig) (*debug.Server, error) {
+// RunDefaultDebugServerWithTCPListeners protects only the TCP listener. The Unix socket stays open.
+func RunDefaultDebugServerWithTCPListeners(unixSocket, httpServerAddress string, logger *log.Logger, listeners *api.TCPListeners) (*debug.Server, error) {
 	dbgSrv := debug.NewServer("/debug", unixSocket, httpServerAddress, logger)
 
-	dbgSrv.TCPConfig = cfg
+	dbgSrv.TCP = listeners
 
 	dbgSrv.RegisterHandler(http.MethodGet, "/", func(_ *http.Request) (interface{}, error) {
 		return "debug endpoint is alive", nil

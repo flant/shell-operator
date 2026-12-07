@@ -30,7 +30,7 @@ type Server struct {
 	Prefix     string
 	SocketPath string
 	HttpAddr   string
-	TCPConfig  api.TCPConfig
+	TCP        *api.TCPListeners
 
 	Router chi.Router
 
@@ -102,7 +102,7 @@ func (s *Server) Init() error {
 
 	if s.HttpAddr != "" {
 		// Every route of the TCP listener requires debug access. The Unix socket serves them as is.
-		requireDebug := s.TCPConfig.Require(api.AccessDebug)
+		requireDebug := s.TCP.Require(api.AccessDebug)
 		protectedRouter := requireDebug(s.Router)
 
 		httpSrv := &http.Server{
@@ -118,7 +118,7 @@ func (s *Server) Init() error {
 
 		go func() {
 			defer close(httpDone)
-			if err := s.TCPConfig.ListenAndServe(httpSrv); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := s.TCP.ListenAndServe(httpSrv); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				s.logger.Error("Debug HTTP server stopped with error", log.Err(err))
 			}
 		}()

@@ -24,9 +24,9 @@ import (
 type baseHTTPServer struct {
 	router chi.Router
 
-	tcpConfig api.TCPConfig
-	address   string
-	port      string
+	tcp     *api.TCPListeners
+	address string
+	port    string
 
 	mu     sync.Mutex
 	srv    *http.Server
@@ -34,9 +34,9 @@ type baseHTTPServer struct {
 	logger *log.Logger
 }
 
-// SetTCPConfig configures the API listener before Start.
-func (bhs *baseHTTPServer) SetTCPConfig(cfg api.TCPConfig) {
-	bhs.tcpConfig = cfg
+// SetTCPListeners configures the API listener before Start.
+func (bhs *baseHTTPServer) SetTCPListeners(listeners *api.TCPListeners) {
+	bhs.tcp = listeners
 }
 
 // Start runs the http server in a background goroutine. It returns
@@ -62,7 +62,7 @@ func (bhs *baseHTTPServer) Start(_ context.Context) {
 
 	go func() {
 		defer close(doneCh)
-		if err := bhs.tcpConfig.ListenAndServe(srv); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := bhs.tcp.ListenAndServe(srv); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("base http server stopped with error", log.Err(err))
 		}
 	}()
@@ -112,11 +112,11 @@ func (bhs *baseHTTPServer) serverLogger() *log.Logger {
 }
 
 // require protects a route with the access.
-// Routes are registered before SetTCPConfig, so the Authorizer is read when a request arrives.
+// Routes are registered before SetTCPListeners, so the listeners are read when a request arrives.
 func (bhs *baseHTTPServer) require(access api.Access) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			requireAccess := bhs.tcpConfig.Require(access)
+			requireAccess := bhs.tcp.Require(access)
 			protected := requireAccess(next)
 			protected.ServeHTTP(w, r)
 		})

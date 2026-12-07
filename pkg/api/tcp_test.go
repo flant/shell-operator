@@ -21,15 +21,15 @@ func TestListenerTimeouts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := &http.Server{ReadTimeout: tc.read, ReadHeaderTimeout: tc.header, IdleTimeout: tc.idle}
-			cfg := TCPConfig{}
+			var listeners *TCPListeners
 			if tc.tls {
-				cfg.TLSConfig = &tls.Config{}
+				listeners = &TCPListeners{tlsConfig: &tls.Config{}}
 			}
 			// A stopped server returns immediately without binding a port.
 			if err := srv.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if err := cfg.ListenAndServe(srv); err != http.ErrServerClosed {
+			if err := listeners.ListenAndServe(srv); err != http.ErrServerClosed {
 				t.Fatal(err)
 			}
 			if srv.ReadHeaderTimeout != tc.wantHeader || srv.IdleTimeout != tc.wantIdle {
