@@ -28,7 +28,7 @@ Please see the [docs](https://flant.github.io/shell-operator/) for more in-depth
 
 # Examples and notable users
 
-More examples of how you can use shell-operator are available in the [examples](examples/) directory.
+For more shell-operator examples, see the [examples](examples/) directory.
 
 Prominent shell-operator use cases include:
 
