@@ -106,7 +106,7 @@ jobs:
           ls -la $GOPATH/bin
           ginkgo version
       - name: Start kind cluster
-        uses: engineerd/setup-kind@v0.6.2
+        uses: engineerd/setup-kind@ecfad61750951586a9ef973db567df1d28671bdc # v0.6.2 https://github.com/engineerd/setup-kind/commit/ecfad61750951586a9ef973db567df1d28671bdc (includes dist/main/index.js)
         with:
           version: ${{ matrix.kind_version }}
           image: ${{ matrix.kind_node_image }}
