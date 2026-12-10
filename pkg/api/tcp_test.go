@@ -10,26 +10,17 @@ import (
 func TestListenerTimeouts(t *testing.T) {
 	for _, tc := range []struct {
 		name                                     string
-		tls                                      bool
 		read, header, idle, wantHeader, wantIdle time.Duration
 	}{
-		{name: "debug TLS", tls: true, wantHeader: 10 * time.Second, wantIdle: 2 * time.Minute},
-		{name: "API TLS", tls: true, read: 90 * time.Second, wantHeader: 10 * time.Second, wantIdle: 90 * time.Second},
-		{name: "short read timeout", tls: true, read: time.Second, wantHeader: time.Second, wantIdle: time.Second},
-		{name: "explicit timeouts", tls: true, header: -1, idle: 5 * time.Minute, wantHeader: -1, wantIdle: 5 * time.Minute},
-		{name: "plain HTTP", read: 90 * time.Second},
+		{name: "debug TLS", wantHeader: 10 * time.Second, wantIdle: 2 * time.Minute},
+		{name: "API TLS", read: 90 * time.Second, wantHeader: 10 * time.Second, wantIdle: 90 * time.Second},
+		{name: "short read timeout", read: time.Second, wantHeader: time.Second, wantIdle: time.Second},
+		{name: "explicit timeouts", header: -1, idle: 5 * time.Minute, wantHeader: -1, wantIdle: 5 * time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := &http.Server{ReadTimeout: tc.read, ReadHeaderTimeout: tc.header, IdleTimeout: tc.idle}
-			var listeners *TCPListeners
-			if tc.tls {
-				listeners = &TCPListeners{tlsConfig: &tls.Config{}}
-			}
-			// A stopped server returns immediately without binding a port.
-			if err := srv.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if err := listeners.ListenAndServe(srv); err != http.ErrServerClosed {
+			protection := &Protection{tlsConfig: &tls.Config{}}
+			if err := protection.ConfigureTLS(srv); err != nil {
 				t.Fatal(err)
 			}
 			if srv.ReadHeaderTimeout != tc.wantHeader || srv.IdleTimeout != tc.wantIdle {

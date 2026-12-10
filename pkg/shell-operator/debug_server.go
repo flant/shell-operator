@@ -18,25 +18,24 @@ import (
 // hook path may be nested like: /hook/myfolder/myhook.sh/snapshots
 var snapshotRe = regexp.MustCompile(`/hook/(.*)/snapshots.*`)
 
-// RunDefaultDebugServer initialized and run default debug server on unix and http sockets
-// This method is also used in addon-operator
+// RunDefaultDebugServer starts the local debug socket and optional HTTP endpoint.
 func RunDefaultDebugServer(unixSocket, httpServerAddress string, logger *log.Logger) (*debug.Server, error) {
-	return RunDefaultDebugServerWithTCPListeners(unixSocket, httpServerAddress, logger, nil)
+	server := newDefaultDebugServer(unixSocket, httpServerAddress, logger)
+	return server, server.Init()
 }
 
-// RunDefaultDebugServerWithTCPListeners protects only the TCP listener. The Unix socket stays open.
-func RunDefaultDebugServerWithTCPListeners(unixSocket, httpServerAddress string, logger *log.Logger, listeners *api.TCPListeners) (*debug.Server, error) {
-	dbgSrv := debug.NewServer("/debug", unixSocket, httpServerAddress, logger)
+// RunProtectedDebugServer starts the local debug socket and protects the TCP endpoint with HTTPS and debug access.
+func RunProtectedDebugServer(unixSocket, httpServerAddress string, logger *log.Logger, protection *api.Protection) (*debug.Server, error) {
+	server := newDefaultDebugServer(unixSocket, httpServerAddress, logger)
+	return server, server.InitProtected(protection)
+}
 
-	dbgSrv.TCP = listeners
-
-	dbgSrv.RegisterHandler(http.MethodGet, "/", func(_ *http.Request) (interface{}, error) {
+func newDefaultDebugServer(unixSocket, httpServerAddress string, logger *log.Logger) *debug.Server {
+	server := debug.NewServer("/debug", unixSocket, httpServerAddress, logger)
+	server.RegisterHandler(http.MethodGet, "/", func(_ *http.Request) (interface{}, error) {
 		return "debug endpoint is alive", nil
 	})
-
-	err := dbgSrv.Init()
-
-	return dbgSrv, err
+	return server
 }
 
 // RegisterDebugQueueRoutes register routes for dumping main queue

@@ -255,8 +255,8 @@ func TestProtectedTCPListeners(t *testing.T) {
 		api.AccessDebug:   {Namespace: "operator", Resource: "deployments", Subresource: "debug"},
 		api.AccessMetrics: {Namespace: "operator", Resource: "deployments", Subresource: "metrics"},
 	}
-	listeners, err := api.NewTCPListeners(
-		api.TCPConfig{
+	protection, err := api.NewProtection(
+		api.ProtectionConfig{
 			CertFile: certFile,
 			KeyFile:  keyFile,
 			Debug:    resources[api.AccessDebug],
@@ -270,7 +270,7 @@ func TestProtectedTCPListeners(t *testing.T) {
 
 	socket := filepath.Join(dir, "debug.sock")
 	debugAddr := net.JoinHostPort("127.0.0.1", pickFreePort(t))
-	dbg, err := RunDefaultDebugServerWithTCPListeners(socket, debugAddr, log.NewNop(), listeners)
+	dbg, err := RunProtectedDebugServer(socket, debugAddr, log.NewNop(), protection)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, dbg.Shutdown(context.Background())) })
 
@@ -281,9 +281,8 @@ func TestProtectedTCPListeners(t *testing.T) {
 	apiServer := newBaseHTTPServer("127.0.0.1", apiPort, log.NewNop())
 	apiServer.RegisterRoute(http.MethodGet, "/healthz", ok)
 	apiServer.RegisterProtectedRoute(api.AccessMetrics, http.MethodGet, "/metrics", ok)
-	// Routes are registered before the listener is configured, as the operator does.
-	apiServer.SetTCPListeners(listeners)
-	apiServer.Start(t.Context())
+	apiServer.RegisterProtectedRoute(api.AccessDebug, http.MethodGet, "/status/converge", ok)
+	require.NoError(t, apiServer.StartProtected(t.Context(), protection))
 	t.Cleanup(func() { assert.NoError(t, apiServer.Shutdown(context.Background())) })
 
 	client := fixture.Client()
@@ -323,6 +322,7 @@ func TestProtectedTCPListeners(t *testing.T) {
 		{address: apiAddr + "/healthz", status: http.StatusOK},
 		{address: apiAddr + "/metrics", access: api.AccessMetrics, status: http.StatusOK},
 		{address: apiAddr + "/discovery", access: api.AccessDebug, status: http.StatusOK},
+		{address: apiAddr + "/status/converge", access: api.AccessDebug, status: http.StatusOK},
 		{address: apiAddr + "/debug/pprof/", access: api.AccessDebug, status: http.StatusOK},
 		{address: apiAddr + "/debug/pprof?debug=1", access: api.AccessDebug, status: http.StatusMovedPermanently},
 		{address: debugAddr + "/", access: api.AccessDebug, status: http.StatusOK},
@@ -358,4 +358,32 @@ func TestProtectedTCPListeners(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, listener.Close())
 	}
+}
+
+func TestProtectedStartRequiresProtection(t *testing.T) {
+	for _, protection := range []*api.Protection{nil, {}} {
+		apiServer := newBaseHTTPServer("127.0.0.1", "0", log.NewNop())
+		require.Error(t, apiServer.StartProtected(t.Context(), protection))
+		require.Nil(t, apiServer.srv)
+
+		socket := filepath.Join(t.TempDir(), "debug.sock")
+		_, err := RunProtectedDebugServer(socket, "127.0.0.1:0", log.NewNop(), protection)
+		require.ErrorContains(t, err, "TLS and RBAC")
+		require.NoFileExists(t, socket)
+	}
+}
+
+func TestPlainAPIAllowsProtectedRoutes(t *testing.T) {
+	port := pickFreePort(t)
+	op := buildMinimalOperator(t, "127.0.0.1", port)
+	op.APIServer.RegisterProtectedRoute(api.AccessMetrics, http.MethodGet, "/metrics", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	op.APIServer.Start(t.Context())
+	t.Cleanup(func() { assert.NoError(t, op.APIServer.Shutdown(context.Background())) })
+	waitForServer(t, port, 2*time.Second)
+	resp, err := http.Get("http://127.0.0.1:" + port + "/metrics")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
 }

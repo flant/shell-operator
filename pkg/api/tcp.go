@@ -12,8 +12,8 @@ import (
 	metricsstorage "github.com/deckhouse/deckhouse/pkg/metrics-storage"
 )
 
-// TCPConfig configures protected TCP listeners.
-type TCPConfig struct {
+// ProtectionConfig configures protected TCP listeners.
+type ProtectionConfig struct {
 	// CertFile and KeyFile hold the serving certificate. They are reread when they change.
 	CertFile string
 	KeyFile  string
@@ -24,17 +24,16 @@ type TCPConfig struct {
 	Metrics auth.ResourceAttributes
 }
 
-// TCPListeners serves the TCP listeners of an operator over HTTPS and checks the callers
-// of protected routes against Kubernetes RBAC. A nil TCPListeners serves plain HTTP and protects no route.
-type TCPListeners struct {
+// Protection holds the TLS configuration and RBAC middleware shared by protected servers.
+type Protection struct {
 	tlsConfig  *tls.Config
 	middleware *auth.Middleware
 	debug      auth.ResourceAttributes
 	metrics    auth.ResourceAttributes
 }
 
-// NewTCPListeners needs a client that may create tokenreviews and subjectaccessreviews.
-func NewTCPListeners(cfg TCPConfig, client auth.Client, metrics metricsstorage.Storage, logger *log.Logger) (*TCPListeners, error) {
+// NewProtection needs a client that may create tokenreviews and subjectaccessreviews.
+func NewProtection(cfg ProtectionConfig, client auth.Client, metrics metricsstorage.Storage, logger *log.Logger) (*Protection, error) {
 	if cfg.CertFile == "" || cfg.KeyFile == "" {
 		return nil, errors.New("serving certificate and key are required")
 	}
@@ -61,7 +60,7 @@ func NewTCPListeners(cfg TCPConfig, client auth.Client, metrics metricsstorage.S
 		return nil, fmt.Errorf("load serving certificate: %w", err)
 	}
 
-	return &TCPListeners{
+	return &Protection{
 		tlsConfig:  tlsConfig,
 		middleware: middleware,
 		debug:      cfg.Debug,
@@ -69,34 +68,26 @@ func NewTCPListeners(cfg TCPConfig, client auth.Client, metrics metricsstorage.S
 	}, nil
 }
 
-// TLS reports whether the listeners serve HTTPS.
-func (l *TCPListeners) TLS() bool {
-	return l != nil
-}
-
 // Require protects a route with the access. An access other than metrics requires debug.
-func (l *TCPListeners) Require(access Access) func(http.Handler) http.Handler {
-	if l == nil {
-		return func(next http.Handler) http.Handler { return next }
-	}
+func (p *Protection) Require(access Access) func(http.Handler) http.Handler {
 	if access == AccessMetrics {
-		return l.middleware.Require(l.metrics)
+		return p.middleware.Require(p.metrics)
 	}
 
-	return l.middleware.Require(l.debug)
+	return p.middleware.Require(p.debug)
 }
 
-// ListenAndServe starts a listener.
-func (l *TCPListeners) ListenAndServe(srv *http.Server) error {
-	if l == nil {
-		return srv.ListenAndServe()
+// ConfigureTLS prepares srv for ListenAndServeTLS. Protection must come from NewProtection.
+func (p *Protection) ConfigureTLS(srv *http.Server) error {
+	if p == nil || p.tlsConfig == nil {
+		return errors.New("protected server requires TLS and RBAC configuration")
 	}
 
 	srv.ReadHeaderTimeout = tlsTimeout(srv.ReadHeaderTimeout, srv.ReadTimeout, 10*time.Second)
 	srv.IdleTimeout = tlsTimeout(srv.IdleTimeout, srv.ReadTimeout, 2*time.Minute)
-	srv.TLSConfig = l.tlsConfig.Clone()
+	srv.TLSConfig = p.tlsConfig.Clone()
 
-	return srv.ListenAndServeTLS("", "")
+	return nil
 }
 
 // An unset HTTP timeout inherits ReadTimeout. Keep the tighter positive limit.

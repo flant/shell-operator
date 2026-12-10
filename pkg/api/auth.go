@@ -1,5 +1,4 @@
-// Package api holds the contract of the HTTP listeners:
-// the accesses that routes require and the serving of TCP listeners.
+// Package api configures TLS and per-route access checks for operator HTTP servers.
 package api
 
 // Access is what a route requires from its caller.
