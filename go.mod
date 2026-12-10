@@ -4,7 +4,7 @@ go 1.26.4
 
 require (
 	github.com/deckhouse/deckhouse/pkg/log v0.2.1
-	github.com/deckhouse/deckhouse/pkg/metrics-storage v0.3.0
+	github.com/deckhouse/deckhouse/pkg/metrics-storage v0.4.0
 	github.com/flant/kube-client v1.10.0
 	github.com/go-chi/chi/v5 v5.3.0
 	github.com/go-openapi/spec v0.22.1
@@ -25,10 +25,10 @@ require (
 	golang.org/x/time v0.15.0
 	gopkg.in/robfig/cron.v2 v2.0.0-20150107220207-be2e0b0deed5
 	gopkg.in/yaml.v3 v3.0.1
-	k8s.io/api v0.35.8
+	k8s.io/api v0.35.9
 	k8s.io/apiextensions-apiserver v0.35.8
-	k8s.io/apimachinery v0.35.8
-	k8s.io/client-go v0.35.8
+	k8s.io/apimachinery v0.35.9
+	k8s.io/client-go v0.35.9
 	sigs.k8s.io/yaml v1.6.0
 )
 
@@ -37,6 +37,7 @@ replace github.com/go-openapi/validate => github.com/flant/go-openapi-validate v
 
 require (
 	github.com/caarlos0/env/v11 v11.4.1
+	github.com/deckhouse/deckhouse/pkg/kube-rbac-auth v0.3.0
 	github.com/deckhouse/module-sdk v0.13.0
 	github.com/go-openapi/swag/yamlutils v0.26.0
 	github.com/goccy/go-json v0.10.6
