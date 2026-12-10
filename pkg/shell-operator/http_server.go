@@ -21,68 +21,38 @@ import (
 	"github.com/flant/shell-operator/pkg/api"
 )
 
-type apiRoute struct {
-	method, pattern string
-	handler         http.Handler
-	access          *api.Access
-}
-
 type baseHTTPServer struct {
-	routes []apiRoute
+	Router chi.Router
 
 	address string
 	port    string
+	logger  *log.Logger
+	srv     *http.Server
+	serve   func() error
 
 	mu     sync.Mutex
-	srv    *http.Server
 	doneCh chan struct{}
-	logger *log.Logger
 }
 
-// Start serves the API over plain HTTP. Shutdown stops the background server.
+// Start opens the configured listener in the background.
 func (bhs *baseHTTPServer) Start(_ context.Context) {
-	srv := bhs.newHTTPServer()
-	srv.Handler = bhs.router(nil)
-	bhs.start(srv, srv.ListenAndServe)
-}
-
-// StartProtected serves the API over HTTPS and checks the access declared by each protected route.
-func (bhs *baseHTTPServer) StartProtected(_ context.Context, protection *api.Protection) error {
-	srv := bhs.newHTTPServer()
-	if err := protection.ConfigureTLS(srv); err != nil {
-		return err
-	}
-	srv.Handler = bhs.router(protection)
-	bhs.start(srv, func() error { return srv.ListenAndServeTLS("", "") })
-	return nil
-}
-
-func (bhs *baseHTTPServer) newHTTPServer() *http.Server {
-	return &http.Server{
-		Addr:         net.JoinHostPort(strings.TrimSuffix(strings.TrimPrefix(bhs.address, "["), "]"), bhs.port),
-		ReadTimeout:  90 * time.Second,
-		WriteTimeout: 90 * time.Second,
-	}
-}
-
-func (bhs *baseHTTPServer) start(srv *http.Server, serve func() error) {
-	doneCh := make(chan struct{})
-
 	bhs.mu.Lock()
-	bhs.srv = srv
+	if bhs.doneCh != nil {
+		bhs.mu.Unlock()
+		return
+	}
+	doneCh := make(chan struct{})
 	bhs.doneCh = doneCh
 	bhs.mu.Unlock()
 
-	logger := bhs.serverLogger()
-
 	go func() {
 		defer close(doneCh)
-		if err := serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("base http server stopped with error", log.Err(err))
+		if err := bhs.serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			bhs.logger.Error("base http server stopped with error", log.Err(err))
 		}
 	}()
 
-	logger.Info("base http server started",
+	bhs.logger.Info("base http server started",
 		slog.String(pkg.LogKeyAddress, bhs.address),
 		slog.String(pkg.LogKeyPort, bhs.port))
 }
@@ -90,57 +60,70 @@ func (bhs *baseHTTPServer) start(srv *http.Server, serve func() error) {
 // Shutdown gracefully stops the HTTP server. It is safe to call before Start or more than once.
 func (bhs *baseHTTPServer) Shutdown(ctx context.Context) error {
 	bhs.mu.Lock()
-	srv := bhs.srv
 	doneCh := bhs.doneCh
-	bhs.srv = nil
 	bhs.mu.Unlock()
 
-	if srv == nil {
+	if doneCh == nil {
 		return nil
 	}
 
-	if err := srv.Shutdown(ctx); err != nil {
+	if err := bhs.srv.Shutdown(ctx); err != nil {
 		return fmt.Errorf("base http server shutdown: %w", err)
 	}
-	if doneCh != nil {
-		select {
-		case <-doneCh:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	select {
+	case <-doneCh:
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	bhs.serverLogger().Info("base http server stopped")
+	bhs.logger.Info("base http server stopped")
 	return nil
-}
-
-// serverLogger returns the per-instance logger if set, falling back to the
-// package default so older constructors keep working.
-func (bhs *baseHTTPServer) serverLogger() *log.Logger {
-	bhs.mu.Lock()
-	l := bhs.logger
-	bhs.mu.Unlock()
-	if l != nil {
-		return l
-	}
-	return log.NewLogger()
 }
 
 // RegisterRoute adds a public route before starting the API server.
 func (bhs *baseHTTPServer) RegisterRoute(method, pattern string, h http.HandlerFunc) {
-	bhs.routes = append(bhs.routes, apiRoute{method: method, pattern: pattern, handler: h})
+	switch method {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete:
+		bhs.Router.Method(method, pattern, h)
+	}
 }
 
-// RegisterProtectedRoute adds a route before startup. HTTPS callers need the specified access.
-func (bhs *baseHTTPServer) RegisterProtectedRoute(access api.Access, method, pattern string, h http.HandlerFunc) {
-	bhs.routes = append(bhs.routes, apiRoute{method: method, pattern: pattern, handler: h, access: &access})
+// SetupAPIServer prepares the common operator endpoints for HTTP.
+func (op *ShellOperator) SetupAPIServer(address, port string) {
+	server := newBaseHTTPServer(address, port, op.logger.Named("api-server"))
+	op.registerCommonAPIRoutes(server.Router, nil)
+	server.serve = server.srv.ListenAndServe
+	op.APIServer = server
+}
+
+// SetupProtectedAPIServer prepares the common operator endpoints for HTTPS with RBAC.
+func (op *ShellOperator) SetupProtectedAPIServer(address, port string, protection *api.Protection) error {
+	server := newBaseHTTPServer(address, port, op.logger.Named("api-server"))
+	if err := protection.ConfigureTLS(server.srv); err != nil {
+		return err
+	}
+	op.registerCommonAPIRoutes(server.Router, protection)
+	server.serve = func() error { return server.srv.ListenAndServeTLS("", "") }
+	op.APIServer = server
+	return nil
 }
 
 func newBaseHTTPServer(address, port string, logger *log.Logger) *baseHTTPServer {
-	return &baseHTTPServer{address: address, port: port, logger: logger}
+	router := chi.NewRouter()
+	return &baseHTTPServer{
+		Router:  router,
+		address: address,
+		port:    port,
+		logger:  logger,
+		srv: &http.Server{
+			Handler:      router,
+			Addr:         net.JoinHostPort(strings.TrimSuffix(strings.TrimPrefix(address, "["), "]"), port),
+			ReadTimeout:  90 * time.Second,
+			WriteTimeout: 90 * time.Second,
+		},
+	}
 }
 
-func (bhs *baseHTTPServer) router(protection *api.Protection) chi.Router {
-	router := chi.NewRouter()
+func (op *ShellOperator) registerCommonAPIRoutes(router chi.Router, protection *api.Protection) {
 	router.Group(func(r chi.Router) {
 		if protection != nil {
 			r.Use(protection.Require(api.AccessDebug))
@@ -151,17 +134,8 @@ func (bhs *baseHTTPServer) router(protection *api.Protection) chi.Router {
 		r.Get("/debug/pprof", redirectToProfilerIndex("pprof/"))
 		r.Get("/discovery", func(w http.ResponseWriter, _ *http.Request) { listRoutes(w, router) })
 	})
-	for _, route := range bhs.routes {
-		switch route.method {
-		case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete:
-			handler := route.handler
-			if protection != nil && route.access != nil {
-				handler = protection.Require(*route.access)(handler)
-			}
-			router.Method(route.method, route.pattern, handler)
-		}
-	}
-	return router
+
+	op.registerMetricRoutes(router, protection)
 }
 
 // Relative Location preserves the query and the URL prefix of a reverse proxy.
@@ -197,10 +171,8 @@ func listRoutes(writer http.ResponseWriter, router chi.Router) {
 	_, _ = writer.Write(buf.Bytes())
 }
 
-func registerRootRoute(op *ShellOperator) {
-	port := op.APIServer.port
-	op.APIServer.RegisterProtectedRoute(api.AccessDebug, http.MethodGet, "/", func(writer http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintf(writer, `<html>
+func (bhs *baseHTTPServer) handleRootPage(writer http.ResponseWriter, _ *http.Request) {
+	_, _ = fmt.Fprintf(writer, `<html>
   <head><title>Shell operator</title></head>
   <body>
     <h1>Shell operator</h1>
@@ -212,6 +184,5 @@ func registerRootRoute(op *ShellOperator) {
       <dd>- go tool pprof http://SHELL_OPERATOR_IP:%[1]s/debug/pprof/profile</dd>
     </dl>
   </body>
-</html>`, port)
-	})
+</html>`, bhs.port)
 }

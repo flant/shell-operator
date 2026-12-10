@@ -15,28 +15,17 @@
 package shell_operator
 
 import (
-	"fmt"
-	"net/http"
+	"github.com/go-chi/chi/v5"
 
 	"github.com/flant/shell-operator/pkg/api"
-	"github.com/flant/shell-operator/pkg/metrics"
 )
 
-// setupMetricStorage creates and initializes metrics storage for built-in operator metrics.
-// If MetricStorage is already set via options, it uses that; otherwise creates a new one.
-func (op *ShellOperator) setupMetricStorage(kubeEventsManagerLabels []string) error {
-	err := metrics.RegisterOperatorMetrics(op.MetricStorage, kubeEventsManagerLabels)
-	if err != nil {
-		return fmt.Errorf("register operator metrics: %w", err)
-	}
-
-	op.APIServer.RegisterProtectedRoute(api.AccessMetrics, http.MethodGet, "/metrics", op.MetricStorage.Handler().ServeHTTP)
-
-	return nil
-}
-
-// setupHookMetricStorage creates and initializes metrics storage for hook metrics.
-// If HookMetricStorage is already set via options, it uses that; otherwise creates a new one.
-func (op *ShellOperator) setupHookMetricStorage() {
-	op.APIServer.RegisterProtectedRoute(api.AccessMetrics, http.MethodGet, "/metrics/hooks", op.HookMetricStorage.Handler().ServeHTTP)
+func (op *ShellOperator) registerMetricRoutes(router chi.Router, protection *api.Protection) {
+	router.Group(func(r chi.Router) {
+		if protection != nil {
+			r.Use(protection.Require(api.AccessMetrics))
+		}
+		r.Get("/metrics", op.MetricStorage.Handler().ServeHTTP)
+		r.Get("/metrics/hooks", op.HookMetricStorage.Handler().ServeHTTP)
+	})
 }

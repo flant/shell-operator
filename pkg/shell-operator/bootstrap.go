@@ -154,6 +154,12 @@ func (op *ShellOperator) AssembleCommonOperatorFromConfig(cfg *app.Config, kubeE
 	return op.AssembleCommonOperator(listenAddress, listenPort, kubeEventsManagerLabels, mainKubeCfg, patcherKubeCfg)
 }
 
+// AssembleDependenciesFromConfig prepares the operator dependencies for callers that set up their own API server.
+func (op *ShellOperator) AssembleDependenciesFromConfig(cfg *app.Config, kubeEventsManagerLabels []string) error {
+	mainKubeCfg, patcherKubeCfg := kubeClientConfigsFromAppConfig(cfg)
+	return op.assembleDependencies(kubeEventsManagerLabels, mainKubeCfg, patcherKubeCfg)
+}
+
 // listenAddrFromAppConfig returns the HTTP server listen address/port from cfg
 // or empty strings when cfg is nil. Extracted as a helper so unit tests can
 // assert that no environment variable is consulted during derivation.
@@ -200,16 +206,18 @@ func kubeClientConfigsFromAppConfig(cfg *app.Config) (KubeClientConfig, KubeClie
 // For library consumers that already hold an *app.Config, prefer
 // AssembleCommonOperatorFromConfig instead of unpacking fields by hand.
 func (op *ShellOperator) AssembleCommonOperator(listenAddress, listenPort string, kubeEventsManagerLabels []string, mainKubeCfg, patcherKubeCfg KubeClientConfig) error {
-	op.APIServer = newBaseHTTPServer(listenAddress, listenPort, op.logger.Named("api-server"))
-
-	// built-in metrics
-	err := op.setupMetricStorage(kubeEventsManagerLabels)
-	if err != nil {
-		return fmt.Errorf("setup metric storage: %w", err)
+	if err := op.assembleDependencies(kubeEventsManagerLabels, mainKubeCfg, patcherKubeCfg); err != nil {
+		return err
 	}
+	op.SetupAPIServer(listenAddress, listenPort)
+	return nil
+}
 
-	// metrics from user's hooks
-	op.setupHookMetricStorage()
+func (op *ShellOperator) assembleDependencies(kubeEventsManagerLabels []string, mainKubeCfg, patcherKubeCfg KubeClientConfig) error {
+	err := metrics.RegisterOperatorMetrics(op.MetricStorage, kubeEventsManagerLabels)
+	if err != nil {
+		return fmt.Errorf("register operator metrics: %w", err)
+	}
 
 	// 'main' Kubernetes client.
 	op.KubeClient, err = initDefaultMainKubeClient(mainKubeCfg, op.MetricStorage, op.logger)
@@ -231,7 +239,7 @@ func (op *ShellOperator) AssembleCommonOperator(listenAddress, listenPort string
 // assembleShellOperator creates all dependencies needed for the full-fledged
 // ShellOperator using values from cfg.
 func (op *ShellOperator) assembleShellOperator(cfg *app.Config, hooksDir string, tempDir string, debugServer *debug.Server, runtimeConfig *config.Config) error {
-	registerRootRoute(op)
+	op.APIServer.Router.Get("/", op.APIServer.handleRootPage)
 	// for shell-operator only
 	err := metrics.RegisterHookMetrics(op.HookMetricStorage)
 	if err != nil {

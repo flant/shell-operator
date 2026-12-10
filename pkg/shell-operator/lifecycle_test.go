@@ -69,7 +69,7 @@ func pickFreePort(t *testing.T) string {
 func buildMinimalOperator(t *testing.T, addr, port string) *ShellOperator {
 	t.Helper()
 	op := NewBareShellOperator(context.Background(), WithLogger(log.NewNop()))
-	op.APIServer = newBaseHTTPServer(addr, port, log.NewNop())
+	op.SetupAPIServer(addr, port)
 	op.APIServer.RegisterRoute(http.MethodGet, "/healthz",
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	return op
@@ -278,11 +278,12 @@ func TestProtectedTCPListeners(t *testing.T) {
 	apiAddr := net.JoinHostPort("127.0.0.1", pickFreePort(t))
 	_, apiPort, err := net.SplitHostPort(apiAddr)
 	require.NoError(t, err)
-	apiServer := newBaseHTTPServer("127.0.0.1", apiPort, log.NewNop())
+	op := NewBareShellOperator(t.Context(), WithLogger(log.NewNop()))
+	require.NoError(t, op.SetupProtectedAPIServer("127.0.0.1", apiPort, protection))
+	apiServer := op.APIServer
 	apiServer.RegisterRoute(http.MethodGet, "/healthz", ok)
-	apiServer.RegisterProtectedRoute(api.AccessMetrics, http.MethodGet, "/metrics", ok)
-	apiServer.RegisterProtectedRoute(api.AccessDebug, http.MethodGet, "/status/converge", ok)
-	require.NoError(t, apiServer.StartProtected(t.Context(), protection))
+	apiServer.Router.With(protection.Require(api.AccessDebug)).Get("/status/converge", ok)
+	apiServer.Start(t.Context())
 	t.Cleanup(func() { assert.NoError(t, apiServer.Shutdown(context.Background())) })
 
 	client := fixture.Client()
@@ -321,8 +322,12 @@ func TestProtectedTCPListeners(t *testing.T) {
 	}{
 		{address: apiAddr + "/healthz", status: http.StatusOK},
 		{address: apiAddr + "/metrics", access: api.AccessMetrics, status: http.StatusOK},
+		{address: apiAddr + "/metrics/hooks", access: api.AccessMetrics, status: http.StatusOK},
 		{address: apiAddr + "/discovery", access: api.AccessDebug, status: http.StatusOK},
 		{address: apiAddr + "/status/converge", access: api.AccessDebug, status: http.StatusOK},
+		{address: apiAddr + "/debug", access: api.AccessDebug, status: http.StatusMovedPermanently},
+		{address: apiAddr + "/debug/", access: api.AccessDebug, status: http.StatusMovedPermanently},
+		{address: apiAddr + "/debug/vars", access: api.AccessDebug, status: http.StatusOK},
 		{address: apiAddr + "/debug/pprof/", access: api.AccessDebug, status: http.StatusOK},
 		{address: apiAddr + "/debug/pprof?debug=1", access: api.AccessDebug, status: http.StatusMovedPermanently},
 		{address: debugAddr + "/", access: api.AccessDebug, status: http.StatusOK},
@@ -360,11 +365,13 @@ func TestProtectedTCPListeners(t *testing.T) {
 	}
 }
 
-func TestProtectedStartRequiresProtection(t *testing.T) {
+func TestProtectedSetupRequiresProtection(t *testing.T) {
+	op := NewBareShellOperator(t.Context(), WithLogger(log.NewNop()))
+	op.SetupAPIServer("127.0.0.1", "0")
+	plain := op.APIServer
 	for _, protection := range []*api.Protection{nil, {}} {
-		apiServer := newBaseHTTPServer("127.0.0.1", "0", log.NewNop())
-		require.Error(t, apiServer.StartProtected(t.Context(), protection))
-		require.Nil(t, apiServer.srv)
+		require.Error(t, op.SetupProtectedAPIServer("127.0.0.1", "0", protection))
+		require.Same(t, plain, op.APIServer)
 
 		socket := filepath.Join(t.TempDir(), "debug.sock")
 		_, err := RunProtectedDebugServer(socket, "127.0.0.1:0", log.NewNop(), protection)
@@ -376,14 +383,25 @@ func TestProtectedStartRequiresProtection(t *testing.T) {
 func TestPlainAPIAllowsProtectedRoutes(t *testing.T) {
 	port := pickFreePort(t)
 	op := buildMinimalOperator(t, "127.0.0.1", port)
-	op.APIServer.RegisterProtectedRoute(api.AccessMetrics, http.MethodGet, "/metrics", func(w http.ResponseWriter, _ *http.Request) {
+	op.APIServer.RegisterRoute(http.MethodGet, "/metrics/hooks", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	op.APIServer.Start(t.Context())
 	t.Cleanup(func() { assert.NoError(t, op.APIServer.Shutdown(context.Background())) })
 	waitForServer(t, port, 2*time.Second)
-	resp, err := http.Get("http://127.0.0.1:" + port + "/metrics")
+	base := "http://127.0.0.1:" + port
+	for path, status := range map[string]int{"/metrics": http.StatusOK, "/metrics/hooks": http.StatusNoContent} {
+		resp, err := http.Get(base + path)
+		require.NoError(t, err)
+		resp.Body.Close()
+		require.Equal(t, status, resp.StatusCode)
+	}
+	resp, err := http.Get(base + "/discovery")
 	require.NoError(t, err)
 	defer resp.Body.Close()
-	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	listing, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Contains(t, string(listing), "GET /healthz\n")
+	require.Equal(t, 1, strings.Count(string(listing), "GET /metrics/hooks\n"))
 }
