@@ -1,6 +1,7 @@
 package types
 
 import (
+	stdjson "encoding/json"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -89,7 +90,24 @@ func (o ObjectAndFilterResult) Map() map[string]interface{} {
 }
 
 func (o ObjectAndFilterResult) MarshalJSON() ([]byte, error) {
-	return json.Marshal(o.Map())
+	result, ok := o.FilterResult.(string)
+	if !o.Metadata.RemoveObject || o.Metadata.JqFilter == "" || !ok || result == "" {
+		return json.Marshal(o.Map())
+	}
+
+	// jq already encoded the only field in this record. Decoding it through
+	// Map would rebuild the value and round large integers through float64.
+	const prefix = `{"filterResult":`
+	buf := make(json.RawMessage, 0, len(prefix)+len(result)+1)
+	buf = append(buf, prefix...)
+	buf = append(buf, result...)
+
+	// Validate the value on its own. Unlike go-json's Valid, the standard
+	// library scanner does not materialize the decoded value.
+	if !stdjson.Valid(buf[len(prefix):]) {
+		return json.Marshal(o.Map())
+	}
+	return append(buf, '}'), nil
 }
 
 func (o *ObjectAndFilterResult) RemoveFullObject() {
