@@ -103,8 +103,11 @@ type TaskQueue struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
 
-	waitInProgress atomic.Bool
-	cancelDelay    atomic.Bool
+	wake        chan struct{}
+	waitMu      sync.Mutex
+	waitStart   time.Time
+	waitDelay   time.Duration
+	cancelDelay chan struct{}
 
 	storage *TaskStorage
 
@@ -117,11 +120,12 @@ type TaskQueue struct {
 	measureActionFn     func()
 	measureActionFnOnce sync.Once
 
-	// Timing settings.
+	// Deprecated: workers now wake on enqueue. These polling intervals are ignored.
 	WaitLoopCheckInterval time.Duration
 	DelayOnQueueIsEmpty   time.Duration
-	DelayOnRepeat         time.Duration
-	ExponentialBackoffFn  func(failureCount int) time.Duration
+
+	DelayOnRepeat        time.Duration
+	ExponentialBackoffFn func(failureCount int) time.Duration
 
 	// Compaction
 	compactionCallback func(compactedTasks []task.Task, targetTask task.Task)
@@ -181,6 +185,7 @@ func NewTasksQueue(name string, metricStorage metricsstorage.Storage, opts ...Ta
 	q := &TaskQueue{
 		Name:    name,
 		storage: newTaskStorage(),
+		wake:    make(chan struct{}, 1),
 		// Default timings
 		WaitLoopCheckInterval: DefaultWaitLoopCheckInterval,
 		DelayOnQueueIsEmpty:   DefaultDelayOnQueueIsEmpty,
@@ -270,10 +275,27 @@ func (q *TaskQueue) MeasureActionTime(action string) func() {
 func (q *TaskQueue) GetStatus() string {
 	defer q.MeasureActionTime("GetStatus")()
 
-	return q.status.Get()
+	q.waitMu.Lock()
+	start, delay := q.waitStart, q.waitDelay
+	q.waitMu.Unlock()
+	text := q.status.Get()
+	if start.IsZero() {
+		return text
+	}
+	elapsed := time.Since(start).Truncate(time.Second)
+	if delay <= 0 {
+		return fmt.Sprintf("waiting for task %s", elapsed)
+	}
+	total := delay.Truncate(time.Second)
+	return fmt.Sprintf("%s (%s left of %s delay)", text, max(0, total-elapsed), total)
 }
 
 func (q *TaskQueue) GetStatusType() QueueStatusType {
+	q.waitMu.Lock()
+	defer q.waitMu.Unlock()
+	if !q.waitStart.IsZero() {
+		return QueueStatusSleeping
+	}
 	return q.status.GetType()
 }
 
@@ -301,6 +323,7 @@ func (q *TaskQueue) AddFirst(tasks ...task.Task) {
 	for _, t := range tasks {
 		q.queueTasksCounter.Add(t)
 	}
+	q.notifyWorker()
 }
 
 // RemoveFirst deletes a head element, so head is moved.
@@ -390,6 +413,7 @@ func (q *TaskQueue) AddLast(tasks ...task.Task) {
 			})
 		}
 	}
+	q.notifyWorker()
 }
 
 // compaction merges HookRun tasks for the same hook.
@@ -936,99 +960,71 @@ func (q *TaskQueue) processOne(ctx context.Context, t task.Task) (time.Duration,
 	return nextSleepDelay, stop
 }
 
-// waitForTask returns a task that can be processed or a nil if context is canceled.
-// sleepDelay is used to sleep before check a task, e.g. in case of failed previous task.
-// If queue is empty, then it will be checked every DelayOnQueueIsEmpty.
-func (q *TaskQueue) waitForTask(sleepDelay time.Duration) task.Task {
-	// Check Done channel.
+// A single pending wakeup covers every enqueue. The worker always checks the
+// current head, including when a task was removed before the worker ran.
+func (q *TaskQueue) notifyWorker() {
 	select {
-	case <-q.ctx.Done():
-		return nil
+	case q.wake <- struct{}{}:
 	default:
-	}
-
-	// Shortcut: return the first task if the queue is not empty and delay is not required.
-	if q.Length() > 0 && sleepDelay == 0 {
-		return q.GetFirst()
-	}
-
-	// Initialize wait settings.
-	waitBegin := time.Now()
-	waitUntil := q.DelayOnQueueIsEmpty
-	if sleepDelay != 0 {
-		waitUntil = sleepDelay
-	}
-
-	checkTicker := time.NewTicker(q.WaitLoopCheckInterval)
-	q.waitInProgress.Store(true)
-	q.cancelDelay.Store(false)
-
-	// Snapshot original status
-	origStatusType, origStatusText := q.status.Snapshot()
-
-	defer func() {
-		checkTicker.Stop()
-		q.waitInProgress.Store(false)
-		q.cancelDelay.Store(false)
-		// Restore original status
-		q.status.Restore(origStatusType, origStatusText)
-	}()
-
-	// Wait for the queued task with some delay.
-	// Every tick increases the 'elapsed' counter until it outgrows the waitUntil value.
-	// Or, delay can be canceled to handle new head task immediately.
-	for {
-		checkTask := false
-		select {
-		case <-q.ctx.Done():
-			// Queue is stopped.
-			return nil
-		case <-checkTicker.C:
-			// Check and update waitUntil.
-			elapsed := time.Since(waitBegin)
-
-			if q.cancelDelay.Load() {
-				// Reset waitUntil to check task immediately.
-				waitUntil = elapsed
-			}
-
-			// Wait loop is done or canceled: break select to check for the head task.
-			if elapsed >= waitUntil {
-				// Increase waitUntil to wait on the next iteration and go check for the head task.
-				checkTask = true
-			}
-		}
-
-		// Break the for-loop to see if the head task can be returned.
-		if checkTask {
-			// is empty
-			if q.Length() == 0 {
-				// No task to return: increase wait time.
-				waitUntil += q.DelayOnQueueIsEmpty
-			} else {
-				return q.GetFirst()
-			}
-		}
-
-		// Wait loop still in progress: update queue status.
-		waitTime := time.Since(waitBegin).Truncate(time.Second)
-		if sleepDelay == 0 {
-			q.SetStatusText(fmt.Sprintf("waiting for task %s", waitTime.String()))
-		} else {
-			delay := sleepDelay.Truncate(time.Second)
-			origStatusStr := origStatusText
-			if origStatusStr == "" {
-				origStatusStr = origStatusType.String()
-			}
-			q.SetStatusText(fmt.Sprintf("%s (%s left of %s delay)", origStatusStr, (delay - waitTime).String(), delay.String()))
-		}
 	}
 }
 
-// CancelTaskDelay breaks wait loop. Useful to break the possible long sleep delay.
+func (q *TaskQueue) waitForTask(delay time.Duration) task.Task {
+	if q.ctx.Err() != nil {
+		return nil
+	}
+	if delay <= 0 {
+		if t := q.GetFirst(); t != nil {
+			return t
+		}
+	}
+	q.waitMu.Lock()
+	q.waitStart = time.Now()
+	q.waitDelay = delay
+	var cancel chan struct{}
+	if delay > 0 {
+		cancel = make(chan struct{})
+		q.cancelDelay = cancel
+	}
+	q.waitMu.Unlock()
+	defer func() {
+		q.waitMu.Lock()
+		q.waitStart = time.Time{}
+		q.cancelDelay = nil
+		q.waitMu.Unlock()
+	}()
+
+	// An ordinary enqueue must not shorten a failed task's backoff.
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-q.ctx.Done():
+			return nil
+		case <-cancel:
+		case <-timer.C:
+		}
+	}
+	for q.ctx.Err() == nil {
+		if t := q.GetFirst(); t != nil {
+			return t
+		}
+		select {
+		case <-q.ctx.Done():
+			return nil
+		case <-q.wake:
+		}
+	}
+	return nil
+}
+
+// CancelTaskDelay interrupts only the current retry.
 func (q *TaskQueue) CancelTaskDelay() {
-	if q.waitInProgress.Load() {
-		q.cancelDelay.Store(true)
+	q.waitMu.Lock()
+	defer q.waitMu.Unlock()
+	if q.cancelDelay != nil {
+		close(q.cancelDelay)
+		q.cancelDelay = nil
 	}
 }
 
