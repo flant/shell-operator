@@ -18,7 +18,8 @@ type resourceIDBuffer [128]byte
 // build preserves the namespace/kind/name order used to sort snapshots.
 // The result is valid until the buffer is reused.
 func (buf *resourceIDBuffer) build(obj *unstructured.Unstructured) []byte {
-	dst := append(buf[:0], obj.GetNamespace()...)
+	dst := buf[:0]
+	dst = append(dst, obj.GetNamespace()...)
 	dst = append(dst, '/')
 	dst = append(dst, obj.GetKind()...)
 	dst = append(dst, '/')
