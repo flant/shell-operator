@@ -27,7 +27,6 @@ func applyFilter(compiledFilter filter.CompiledFilter, jqFilterStr string, filte
 		Object: obj,
 	}
 	res.Metadata.JqFilter = jqFilterStr
-	res.Metadata.ResourceId = resourceId(obj)
 
 	// If filterFn is passed, run it and return result.
 	if filterFn != nil {

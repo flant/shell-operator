@@ -226,6 +226,7 @@ func (ei *resourceInformer) loadExistedObjects() error {
 
 	filteredObjects := make(map[string]*kemtypes.ObjectAndFilterResult)
 
+	var idBuf resourceIDBuffer
 	for _, item := range objList.Items {
 		// item is a per-iteration variable, so each pointer in filteredObjects is unique
 		obj, err := ei.factoryStore.transformObject(&item)
@@ -233,6 +234,7 @@ func (ei *resourceInformer) loadExistedObjects() error {
 			return fmt.Errorf("transform '%s/%s': %w", ei.Monitor.Metadata.DebugName, item.GetName(), err)
 		}
 
+		id := string(idBuf.build(obj))
 		var objFilterRes *kemtypes.ObjectAndFilterResult
 		func() {
 			defer measure.Duration(func(d time.Duration) {
@@ -249,11 +251,12 @@ func (ei *resourceInformer) loadExistedObjects() error {
 			objFilterRes.RemoveFullObject()
 		}
 
-		filteredObjects[objFilterRes.Metadata.ResourceId] = objFilterRes
+		objFilterRes.Metadata.ResourceId = id
+		filteredObjects[id] = objFilterRes
 
 		log.Debug("initial list: cached with checksum",
 			slog.String(pkg.LogKeyDebugName, ei.Monitor.Metadata.DebugName),
-			slog.String(pkg.LogKeyResourceId, objFilterRes.Metadata.ResourceId),
+			slog.String(pkg.LogKeyResourceId, id),
 			slog.String(pkg.LogKeyChecksum, objFilterRes.Metadata.Checksum))
 	}
 
@@ -282,10 +285,16 @@ func (ei *resourceInformer) OnDelete(obj interface{}) {
 	ei.handleWatchEvent(obj, kemtypes.WatchEventDeleted)
 }
 
-// HandleKubeEvent register object in cache. Pass object to callback if object's checksum is changed.
-// TODO refactor: pass KubeEvent as argument
-// TODO add delay to merge Added and Modified events (node added and then labels applied — one hook run on Added+Modified is enough)
-// func (ei *resourceInformer) HandleKubeEvent(obj *unstructured.Unstructured, objectId string, filterResult string, newChecksum string, eventType WatchEventType) {
+// lookupResource reuses the cached ID across updates and snapshots. Only a
+// cache miss needs a new string. The caller must hold cacheLock.
+func (ei *resourceInformer) lookupResource(id []byte) (string, *kemtypes.ObjectAndFilterResult) {
+	if cached := ei.cachedObjects[string(id)]; cached != nil {
+		return cached.Metadata.ResourceId, cached
+	}
+	return string(id), nil
+}
+
+// handleWatchEvent updates the cache even when the filter result has not changed.
 func (ei *resourceInformer) handleWatchEvent(object interface{}, eventType kemtypes.WatchEventType) {
 	ei.inFlight.Add(1)
 	defer ei.inFlight.Add(-1)
@@ -310,9 +319,8 @@ func (ei *resourceInformer) handleWatchEvent(object interface{}, eventType kemty
 	}
 	obj := object.(*unstructured.Unstructured)
 
-	resourceId := resourceId(obj)
-
-	// Always calculate checksum and update cache, because we need an actual state in ei.cachedObjects.
+	var idBuf resourceIDBuffer
+	id := idBuf.build(obj)
 
 	var objFilterRes *kemtypes.ObjectAndFilterResult
 	var err error
@@ -333,7 +341,7 @@ func (ei *resourceInformer) handleWatchEvent(object interface{}, eventType kemty
 		// A deleted object must leave the cache even if the filter fails on its last state:
 		// reuse the cached filter result.
 		ei.cacheLock.RLock()
-		cached, ok := ei.cachedObjects[resourceId]
+		cached, ok := ei.cachedObjects[string(id)]
 		ei.cacheLock.RUnlock()
 		if !ok {
 			return
@@ -350,23 +358,22 @@ func (ei *resourceInformer) handleWatchEvent(object interface{}, eventType kemty
 	// Do not fire Added or Modified if object is in cache and its checksum is equal to the newChecksum.
 	// Delete is always fired.
 	switch eventType {
-	case kemtypes.WatchEventAdded:
-		fallthrough
-	case kemtypes.WatchEventModified:
+	case kemtypes.WatchEventAdded, kemtypes.WatchEventModified:
 		// Update object in cache
 		ei.cacheLock.Lock()
-		cachedObject, objectInCache := ei.cachedObjects[resourceId]
+		resourceID, cachedObject := ei.lookupResource(id)
+		objFilterRes.Metadata.ResourceId = resourceID
 		skipEvent := false
-		if objectInCache && cachedObject.Metadata.Checksum == objFilterRes.Metadata.Checksum {
+		if cachedObject != nil && cachedObject.Metadata.Checksum == objFilterRes.Metadata.Checksum {
 			// update object in cache and do not send event
 			log.Debug("skip KubeEvent",
 				slog.String(pkg.LogKeyDebugName, ei.Monitor.Metadata.DebugName),
 				slog.String(pkg.LogKeyEventType, string(eventType)),
-				slog.String(pkg.LogKeyResourceId, resourceId),
+				slog.String(pkg.LogKeyResourceId, resourceID),
 			)
 			skipEvent = true
 		}
-		ei.cachedObjects[resourceId] = objFilterRes
+		ei.cachedObjects[resourceID] = objFilterRes
 		// Update cached objects info.
 		ei.cachedObjectsInfo.Count = uint64(len(ei.cachedObjects))
 		if eventType == kemtypes.WatchEventAdded {
@@ -385,7 +392,8 @@ func (ei *resourceInformer) handleWatchEvent(object interface{}, eventType kemty
 
 	case kemtypes.WatchEventDeleted:
 		ei.cacheLock.Lock()
-		delete(ei.cachedObjects, resourceId)
+		objFilterRes.Metadata.ResourceId, _ = ei.lookupResource(id)
+		delete(ei.cachedObjects, objFilterRes.Metadata.ResourceId)
 		// Update cached objects info.
 		ei.cachedObjectsInfo.Count = uint64(len(ei.cachedObjects))
 		if ei.cachedObjectsInfo.Count == 0 {
@@ -404,7 +412,7 @@ func (ei *resourceInformer) handleWatchEvent(object interface{}, eventType kemty
 		log.Debug("send KubeEvent",
 			slog.String(pkg.LogKeyDebugName, ei.Monitor.Metadata.DebugName),
 			slog.String(pkg.LogKeyEventType, string(eventType)),
-			slog.String(pkg.LogKeyResourceId, resourceId))
+			slog.String(pkg.LogKeyResourceId, objFilterRes.Metadata.ResourceId))
 		// TODO: should be disabled by default and enabled by a debug feature switch
 		// log.Debugf("HandleKubeEvent: obj type is %T, value:\n%#v", obj, obj)
 
@@ -519,9 +527,11 @@ func (ei *resourceInformer) synced(ctx context.Context) bool {
 	ei.cacheLock.RLock()
 	defer ei.cacheLock.RUnlock()
 	found := 0
+	var idBuf resourceIDBuffer
 	for i := range list.Items {
 		obj := &list.Items[i]
-		cached, ok := ei.cachedObjects[resourceId(obj)]
+		id := idBuf.build(obj)
+		cached, ok := ei.cachedObjects[string(id)]
 		if !ok && !selector.Matches(labels.Set(obj.GetLabels())) {
 			// Objects outside the label selector are cached only after their first watch event.
 			continue

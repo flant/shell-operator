@@ -12,11 +12,17 @@ import (
 	kemtypes "github.com/flant/shell-operator/pkg/kube_events_manager/types"
 )
 
-// ResourceId describes object with namespace, kind and name
-//
-// Change with caution, as this string is used for sorting objects and snapshots.
-func resourceId(obj *unstructured.Unstructured) string {
-	return fmt.Sprintf("%s/%s/%s", obj.GetNamespace(), obj.GetKind(), obj.GetName())
+// Most keys fit on the stack. Longer IDs grow through append.
+type resourceIDBuffer [128]byte
+
+// build preserves the namespace/kind/name order used to sort snapshots.
+// The result is valid until the buffer is reused.
+func (buf *resourceIDBuffer) build(obj *unstructured.Unstructured) []byte {
+	dst := append(buf[:0], obj.GetNamespace()...)
+	dst = append(dst, '/')
+	dst = append(dst, obj.GetKind()...)
+	dst = append(dst, '/')
+	return append(dst, obj.GetName()...)
 }
 
 func FormatLabelSelector(selector *metav1.LabelSelector) (string, error) {
