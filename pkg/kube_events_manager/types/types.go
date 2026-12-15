@@ -38,7 +38,8 @@ const (
 
 type ObjectAndFilterResult struct {
 	Metadata struct {
-		JqFilter     string
+		JqFilter string
+		// Checksum is empty for jq filters. Compare the JSON strings in FilterResult directly.
 		Checksum     string
 		ResourceId   string // Used for sorting
 		RemoveObject bool

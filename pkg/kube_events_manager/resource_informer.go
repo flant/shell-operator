@@ -193,8 +193,7 @@ func (ei *resourceInformer) enableKubeEventCb() {
 	ei.eventBuf = nil
 }
 
-// loadExistedObjects get a list of existed objects in namespace that match selectors and
-// fills Checksum map with checksums of existing objects.
+// loadExistedObjects populates the cache with the initial filter results.
 func (ei *resourceInformer) loadExistedObjects() error {
 	defer trace.StartRegion(context.Background(), "loadExistedObjects").End()
 
@@ -251,10 +250,14 @@ func (ei *resourceInformer) loadExistedObjects() error {
 
 		filteredObjects[objFilterRes.Metadata.ResourceId] = objFilterRes
 
-		log.Debug("initial list: cached with checksum",
+		checksum := objFilterRes.Metadata.Checksum
+		if checksum == "" {
+			checksum = "not calculated (jq)"
+		}
+		log.Debug("initial list: cached object",
 			slog.String(pkg.LogKeyDebugName, ei.Monitor.Metadata.DebugName),
 			slog.String(pkg.LogKeyResourceId, objFilterRes.Metadata.ResourceId),
-			slog.String(pkg.LogKeyChecksum, objFilterRes.Metadata.Checksum))
+			slog.String(pkg.LogKeyChecksum, checksum))
 	}
 
 	// Save objects to the cache.
@@ -282,10 +285,8 @@ func (ei *resourceInformer) OnDelete(obj interface{}) {
 	ei.handleWatchEvent(obj, kemtypes.WatchEventDeleted)
 }
 
-// HandleKubeEvent register object in cache. Pass object to callback if object's checksum is changed.
-// TODO refactor: pass KubeEvent as argument
+// handleWatchEvent updates the cache even when the filter result is unchanged.
 // TODO add delay to merge Added and Modified events (node added and then labels applied — one hook run on Added+Modified is enough)
-// func (ei *resourceInformer) HandleKubeEvent(obj *unstructured.Unstructured, objectId string, filterResult string, newChecksum string, eventType WatchEventType) {
 func (ei *resourceInformer) handleWatchEvent(object interface{}, eventType kemtypes.WatchEventType) {
 	ei.inFlight.Add(1)
 	defer ei.inFlight.Add(-1)
@@ -311,8 +312,6 @@ func (ei *resourceInformer) handleWatchEvent(object interface{}, eventType kemty
 	obj := object.(*unstructured.Unstructured)
 
 	resourceId := resourceId(obj)
-
-	// Always calculate checksum and update cache, because we need an actual state in ei.cachedObjects.
 
 	var objFilterRes *kemtypes.ObjectAndFilterResult
 	var err error
@@ -347,25 +346,10 @@ func (ei *resourceInformer) handleWatchEvent(object interface{}, eventType kemty
 		objFilterRes.RemoveFullObject()
 	}
 
-	// Do not fire Added or Modified if object is in cache and its checksum is equal to the newChecksum.
-	// Delete is always fired.
 	switch eventType {
-	case kemtypes.WatchEventAdded:
-		fallthrough
-	case kemtypes.WatchEventModified:
-		// Update object in cache
+	case kemtypes.WatchEventAdded, kemtypes.WatchEventModified:
 		ei.cacheLock.Lock()
 		cachedObject, objectInCache := ei.cachedObjects[resourceId]
-		skipEvent := false
-		if objectInCache && cachedObject.Metadata.Checksum == objFilterRes.Metadata.Checksum {
-			// update object in cache and do not send event
-			log.Debug("skip KubeEvent",
-				slog.String(pkg.LogKeyDebugName, ei.Monitor.Metadata.DebugName),
-				slog.String(pkg.LogKeyEventType, string(eventType)),
-				slog.String(pkg.LogKeyResourceId, resourceId),
-			)
-			skipEvent = true
-		}
 		ei.cachedObjects[resourceId] = objFilterRes
 		// Update cached objects info.
 		ei.cachedObjectsInfo.Count = uint64(len(ei.cachedObjects))
@@ -379,7 +363,15 @@ func (ei *resourceInformer) handleWatchEvent(object interface{}, eventType kemty
 		// Update metrics.
 		ei.metricStorage.GaugeSet(metrics.KubeSnapshotObjects, float64(len(ei.cachedObjects)), ei.Monitor.Metadata.MetricLabels)
 		ei.cacheLock.Unlock()
-		if skipEvent {
+
+		// Cache entries are replaced as a whole. Compare the immutable strings
+		// after unlocking so large jq results do not block snapshot readers.
+		if objectInCache && sameFilterResult(cachedObject, objFilterRes) {
+			log.Debug("skip KubeEvent",
+				slog.String(pkg.LogKeyDebugName, ei.Monitor.Metadata.DebugName),
+				slog.String(pkg.LogKeyEventType, string(eventType)),
+				slog.String(pkg.LogKeyResourceId, resourceId),
+			)
 			return
 		}
 
@@ -534,7 +526,7 @@ func (ei *resourceInformer) synced(ctx context.Context) bool {
 			// handleWatchEvent drops objects the filter fails on: never cached, or cached in an old state.
 			continue
 		}
-		if !ok || res.Metadata.Checksum != cached.Metadata.Checksum {
+		if !ok || !sameFilterResult(res, cached) {
 			// Pending Added or Modified event.
 			return false
 		}

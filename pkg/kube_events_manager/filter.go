@@ -15,11 +15,8 @@ import (
 	json "github.com/flant/shell-operator/pkg/utils/json"
 )
 
-// applyFilter filters object json representation with a pre-compiled jq expression,
-// calculates checksum over the result and returns ObjectAndFilterResult.
-// If compiledFilter is nil, no jq filtering is applied and checksum is calculated
-// over full json representation of the object.
-// jqFilterStr is stored in result metadata for informational purposes only.
+// applyFilter caches the JSON string produced by jq. Go filters and unfiltered
+// objects keep a checksum of their JSON representation for change detection.
 func applyFilter(compiledFilter filter.CompiledFilter, jqFilterStr string, filterFn func(obj *unstructured.Unstructured) (result interface{}, err error), obj *unstructured.Unstructured) (*kemtypes.ObjectAndFilterResult, error) {
 	defer trace.StartRegion(context.Background(), "ApplyJqFilter").End()
 
@@ -47,7 +44,6 @@ func applyFilter(compiledFilter filter.CompiledFilter, jqFilterStr string, filte
 		return res, nil
 	}
 
-	// Render obj to JSON text to apply jq filter.
 	if compiledFilter == nil {
 		data, err := json.Marshal(obj)
 		if err != nil {
@@ -61,8 +57,18 @@ func applyFilter(compiledFilter filter.CompiledFilter, jqFilterStr string, filte
 		}
 
 		res.FilterResult = string(filtered)
-		res.Metadata.Checksum = utils_checksum.CalculateChecksumOfBytes(filtered)
 	}
 
 	return res, nil
+}
+
+// Only jq results omit the checksum. Go filters can also return strings,
+// so the result type alone cannot distinguish the two paths.
+func sameFilterResult(a, b *kemtypes.ObjectAndFilterResult) bool {
+	if a.Metadata.Checksum != "" || b.Metadata.Checksum != "" {
+		return a.Metadata.Checksum == b.Metadata.Checksum
+	}
+	left, leftOK := a.FilterResult.(string)
+	right, rightOK := b.FilterResult.(string)
+	return leftOK && rightOK && left == right
 }

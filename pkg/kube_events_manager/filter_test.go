@@ -1,14 +1,18 @@
 package kubeeventsmanager
 
 import (
-	json "github.com/flant/shell-operator/pkg/utils/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+	"github.com/flant/kube-client/fake"
 	"github.com/flant/shell-operator/pkg/filter/jq"
+	kemtypes "github.com/flant/shell-operator/pkg/kube_events_manager/types"
+	"github.com/flant/shell-operator/pkg/metric"
+	"github.com/flant/shell-operator/pkg/utils/checksum"
+	"github.com/flant/shell-operator/pkg/utils/json"
 )
 
 func TestApplyFilter(t *testing.T) {
@@ -28,7 +32,7 @@ func TestApplyFilter(t *testing.T) {
 		assert.Equal(t, "", res.Metadata.JqFilter)
 	})
 
-	t.Run("compiled filter is applied and checksum calculated over result", func(t *testing.T) {
+	t.Run("compiled filter keeps the JSON result without a checksum", func(t *testing.T) {
 		uns := &unstructured.Unstructured{Object: map[string]interface{}{"spec": map[string]interface{}{"replicas": float64(2)}}}
 		cf, err := jq.Compile(`.spec`)
 		require.NoError(t, err)
@@ -36,40 +40,105 @@ func TestApplyFilter(t *testing.T) {
 		res, err := applyFilter(cf, ".spec", nil, uns)
 		require.NoError(t, err)
 		assert.Equal(t, ".spec", res.Metadata.JqFilter)
-		assert.NotEmpty(t, res.Metadata.Checksum)
+		assert.Empty(t, res.Metadata.Checksum)
 		filterStr, ok := res.FilterResult.(string)
 		require.True(t, ok)
 		assert.Contains(t, filterStr, "replicas")
 	})
 
-	t.Run("checksum differs for different compiled filter results", func(t *testing.T) {
-		cf, err := jq.Compile(`.metadata.name`)
+	t.Run("Go string filter still hashes its JSON result", func(t *testing.T) {
+		fn := func(*unstructured.Unstructured) (any, error) { return "ready", nil }
+		res, err := applyFilter(nil, "", fn, &unstructured.Unstructured{})
 		require.NoError(t, err)
+		assert.Equal(t, checksum.CalculateChecksumOfBytes([]byte(`"ready"`)), res.Metadata.Checksum)
+	})
+}
 
-		uns1 := &unstructured.Unstructured{Object: map[string]interface{}{"metadata": map[string]interface{}{"name": "pod-a"}}}
-		uns2 := &unstructured.Unstructured{Object: map[string]interface{}{"metadata": map[string]interface{}{"name": "pod-b"}}}
-
-		res1, err := applyFilter(cf, ".metadata.name", nil, uns1)
-		require.NoError(t, err)
-		res2, err := applyFilter(cf, ".metadata.name", nil, uns2)
-		require.NoError(t, err)
-
-		assert.NotEqual(t, res1.Metadata.Checksum, res2.Metadata.Checksum)
+func TestSameFilterResult(t *testing.T) {
+	t.Run("Go filters compare checksums even for non-comparable results", func(t *testing.T) {
+		apply := func(value string) *kemtypes.ObjectAndFilterResult {
+			t.Helper()
+			fn := func(*unstructured.Unstructured) (any, error) { return []string{value}, nil }
+			res, err := applyFilter(nil, "", fn, &unstructured.Unstructured{})
+			require.NoError(t, err)
+			return res
+		}
+		assert.True(t, sameFilterResult(apply("a"), apply("a")))
+		assert.False(t, sameFilterResult(apply("a"), apply("b")))
 	})
 
-	t.Run("checksum is same for same compiled filter result", func(t *testing.T) {
-		cf, err := jq.Compile(`.metadata.name`)
-		require.NoError(t, err)
+	cf, err := jq.Compile(".value")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name        string
+		left, right any
+		same        bool
+	}{
+		{"same object with different key order", map[string]any{"a": 1, "b": 2}, map[string]any{"b": 2, "a": 1}, true},
+		{"different array order", []any{"a", "b"}, []any{"b", "a"}, false},
+		{"null and null", nil, nil, true},
+		{"null and string", nil, "null", false},
+		{"same length, different contents", "foo", "bar", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			apply := func(v any) *kemtypes.ObjectAndFilterResult {
+				t.Helper()
+				res, err := applyFilter(cf, ".value", nil, &unstructured.Unstructured{Object: map[string]any{"value": v}})
+				require.NoError(t, err)
+				return res
+			}
+			assert.Equal(t, tc.same, sameFilterResult(apply(tc.left), apply(tc.right)))
+		})
+	}
+}
 
-		uns := &unstructured.Unstructured{Object: map[string]interface{}{"metadata": map[string]interface{}{"name": "pod-a"}}}
-
-		res1, err := applyFilter(cf, ".metadata.name", nil, uns)
-		require.NoError(t, err)
-		res2, err := applyFilter(cf, ".metadata.name", nil, uns)
-		require.NoError(t, err)
-
-		assert.Equal(t, res1.Metadata.Checksum, res2.Metadata.Checksum)
+func TestJQInformerChangeDetection(t *testing.T) {
+	fc := fake.NewFakeCluster(fake.ClusterVersionV121)
+	createNsWithLabels(fc, "default", map[string]string{})
+	createCM(fc, "default", testCM("settings"))
+	storage := metric.NewStorageMock(t)
+	storage.HistogramObserveMock.Set(func(string, float64, map[string]string, []float64) {})
+	storage.GaugeSetMock.Set(func(string, float64, map[string]string) {})
+	cfg := new(MonitorConfig).WithEventTypes(nil)
+	cfg.KeepFullObjectsInMemory = true
+	require.NoError(t, cfg.WithJqFilter(".data.foo"))
+	var events []kemtypes.WatchEventType
+	ri := newResourceInformer("default", "", &resourceInformerConfig{
+		client:       fc.Client,
+		monitor:      cfg,
+		mstor:        storage,
+		factoryStore: NewFactoryStore(t.Context()),
+		eventCb:      func(ev kemtypes.KubeEvent) { events = append(events, ev.WatchEvents...) },
 	})
+	ri.GroupVersionResource = configMapsGVR
+	ri.withContext(t.Context())
+	defer ri.cancel()
+	require.NoError(t, ri.loadExistedObjects())
+	ri.enableKubeEventCb()
+	snapshot := ri.getCachedObjects()
+	require.Len(t, snapshot, 1)
+	require.Empty(t, snapshot[0].Metadata.Checksum)
+	original := snapshot[0].Object
+	ri.OnAdd(original, true)
+
+	// The cache must advance even when only metadata changes.
+	updated := original.DeepCopy()
+	updated.SetResourceVersion("42")
+	ri.OnUpdate(original, updated)
+	require.Empty(t, events)
+	require.Equal(t, "42", ri.getCachedObjects()[0].Object.GetResourceVersion())
+	require.True(t, ri.synced(t.Context()))
+
+	changed := updated.DeepCopy()
+	require.NoError(t, unstructured.SetNestedField(changed.Object, "baz", "data", "foo"))
+	ri.OnUpdate(updated, changed)
+	require.Equal(t, []kemtypes.WatchEventType{kemtypes.WatchEventModified}, events)
+	require.Equal(t, `"baz"`, ri.getCachedObjects()[0].FilterResult)
+	// The fake cluster still holds the original value.
+	require.False(t, ri.synced(t.Context()))
+	ri.OnDelete(changed)
+	require.Empty(t, ri.getCachedObjects())
+	require.Equal(t, []kemtypes.WatchEventType{kemtypes.WatchEventModified, kemtypes.WatchEventDeleted}, events)
 }
 
 // TestMonitorConfig_WithJqFilter validates compilation at MonitorConfig construction time.
@@ -107,16 +176,9 @@ func TestMonitorConfig_WithJqFilter(t *testing.T) {
 		require.NoError(t, err)
 
 		interpreted := jq.NewFilter()
-		resInterpreted, err := applyFilter(nil, "", nil, uns) // no filter → full checksum
-		require.NoError(t, err)
-
-		// Ensure the compiled filter actually applies transformation (not full-object checksum).
 		rawInterpreted, err := interpreted.ApplyFilter(`.spec`, uns.UnstructuredContent())
 		require.NoError(t, err)
 		assert.Equal(t, string(rawInterpreted), resCompiled.FilterResult)
-
-		// And that the unchained path still works.
-		assert.NotEqual(t, resCompiled.Metadata.Checksum, resInterpreted.Metadata.Checksum)
 	})
 }
 
