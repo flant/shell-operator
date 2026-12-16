@@ -20,6 +20,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	pkg "github.com/flant/shell-operator/pkg"
+	"github.com/flant/shell-operator/pkg/api"
 	utils "github.com/flant/shell-operator/pkg/utils/file"
 	json "github.com/flant/shell-operator/pkg/utils/json"
 	structuredLogger "github.com/flant/shell-operator/pkg/utils/structured-logger"
@@ -57,7 +58,24 @@ func NewServer(prefix, socketPath, httpAddr string, logger *log.Logger) *Server 
 	}
 }
 
+// Init starts the Unix socket and, when configured, the plain HTTP debug server.
 func (s *Server) Init() error {
+	httpSrv := &http.Server{Addr: s.HttpAddr, Handler: s.Router}
+	return s.init(httpSrv, httpSrv.ListenAndServe)
+}
+
+// InitProtected starts the Unix socket and protects the TCP debug server with HTTPS and debug access.
+func (s *Server) InitProtected(protection *api.Protection) error {
+	httpSrv := &http.Server{Addr: s.HttpAddr}
+	if err := protection.ConfigureTLS(httpSrv); err != nil {
+		return err
+	}
+	requireDebugMiddleware := protection.Require(api.AccessDebug)
+	httpSrv.Handler = requireDebugMiddleware(s.Router)
+	return s.init(httpSrv, func() error { return httpSrv.ListenAndServeTLS("", "") })
+}
+
+func (s *Server) init(httpSrv *http.Server, serveTCP func() error) error {
 	address := s.SocketPath
 
 	if err := os.MkdirAll(path.Dir(address), 0o700); err != nil {
@@ -99,10 +117,6 @@ func (s *Server) Init() error {
 	}()
 
 	if s.HttpAddr != "" {
-		httpSrv := &http.Server{
-			Addr:    s.HttpAddr,
-			Handler: s.Router,
-		}
 		httpDone := make(chan struct{})
 
 		s.mu.Lock()
@@ -112,7 +126,7 @@ func (s *Server) Init() error {
 
 		go func() {
 			defer close(httpDone)
-			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := serveTCP(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				s.logger.Error("Debug HTTP server stopped with error", log.Err(err))
 			}
 		}()
