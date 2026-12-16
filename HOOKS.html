@@ -437,7 +437,8 @@ kubernetes:
     matchLabels:
       myLabel: &quot;myLabelValue&quot;
   namespace:
-    nameSelector: [&quot;default&quot;]
+    nameSelector:
+      matchNames: [&quot;default&quot;]
   jqFilter: .metadata.labels
   allowFailure: true
   includeSnapshotsFrom: [&quot;label-changes-of-mylabel-pods&quot;]
@@ -447,7 +448,8 @@ kubernetes:
 <h5 id="default-namespace"><a class="header" href="#default-namespace">default Namespace</a></h5>
 <p>Unlike <code>kubectl</code> you should explicitly define <code>namespace.nameSelector</code> to monitor events from <code>default</code> namespace.</p>
 <pre><code class="language-yaml">  namespace:
-    nameSelector: [&quot;default&quot;]
+    nameSelector:
+      matchNames: [&quot;default&quot;]
 </code></pre>
 <h5 id="rbac-is-required"><a class="header" href="#rbac-is-required">RBAC is required</a></h5>
 <p>Shell-operator requires a ServiceAccount with the appropriate <a href="https://kubernetes.io/docs/reference/access-authn-authz/rbac/">RBAC</a> permissions. See examples with RBAC: <a href="https://github.com/flant/shell-operator/tree/main/examples/101-monitor-pods">monitor-pods</a> and <a href="https://github.com/flant/shell-operator/tree/main/examples/102-monitor-namespaces">monitor-namespaces</a>.</p>
@@ -897,7 +899,8 @@ kubernetes:
   kind: pod
   executeHookOnEvent: [&quot;Modified&quot;]
   namespace:
-    nameSelector: [&quot;default&quot;]
+    nameSelector:
+      matchNames: [&quot;default&quot;]
   queue: handle-pods-queue
 settings:
   executionMinInterval: 3s
