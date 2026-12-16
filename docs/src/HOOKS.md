@@ -276,7 +276,8 @@ kubernetes:
     matchLabels:
       myLabel: "myLabelValue"
   namespace:
-    nameSelector: ["default"]
+    nameSelector:
+      matchNames: ["default"]
   jqFilter: .metadata.labels
   allowFailure: true
   includeSnapshotsFrom: ["label-changes-of-mylabel-pods"]
@@ -292,7 +293,8 @@ Unlike `kubectl` you should explicitly define `namespace.nameSelector` to monito
 
 ```yaml
   namespace:
-    nameSelector: ["default"]
+    nameSelector:
+      matchNames: ["default"]
 ```
 
 ##### RBAC is required
@@ -841,7 +843,8 @@ kubernetes:
   kind: pod
   executeHookOnEvent: ["Modified"]
   namespace:
-    nameSelector: ["default"]
+    nameSelector:
+      matchNames: ["default"]
   queue: handle-pods-queue
 settings:
   executionMinInterval: 3s
