@@ -2,7 +2,11 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/deckhouse/deckhouse/pkg/log"
 	. "github.com/onsi/gomega"
@@ -129,4 +133,63 @@ func TestSnapshotsFor_MissingMonitorIsCounted(t *testing.T) {
 	g.Expect(gotMetric).To(Equal(metrics.BindingMonitorMissingTotal))
 	g.Expect(gotValue).To(Equal(1.0))
 	g.Expect(gotLabels).To(Equal(map[string]string{pkg.MetricKeyBinding: binding}))
+}
+
+func TestEnableOneBinding(t *testing.T) {
+	hc, config, manager := newTestKubeController(t)
+	t.Cleanup(manager.Stop)
+	t.Cleanup(hc.DisableKubernetesBindings)
+	first, second := config.OnKubernetesEvents[0].Monitor, config.OnKubernetesEvents[1].Monitor
+	for _, m := range []*kubeeventsmanager.MonitorConfig{first, second} {
+		m.ApiVersion = "test.example.com/v1"
+		m.Kind = "Missing"
+		if _, err := hc.EnableKubernetesBinding(t.Context(), m.Metadata.MonitorId); !errors.Is(err, kubeeventsmanager.ErrKindNotFound) {
+			t.Fatalf("expected discovery miss, got %v", err)
+		}
+	}
+	if !hc.AllKubernetesBindingsDeferred() {
+		t.Fatal("no bindings available")
+	}
+	for i, m := range []*kubeeventsmanager.MonitorConfig{first, second} {
+		m.ApiVersion = "v1"
+		m.Kind = "Pod"
+		info, err := hc.EnableKubernetesBinding(t.Context(), m.Metadata.MonitorId)
+		if err != nil || info.Binding != config.OnKubernetesEvents[i].BindingName || hc.AllKubernetesBindingsDeferred() {
+			t.Fatalf("binding %d: unexpected synchronization %q, err=%v", i, info.Binding, err)
+		}
+		if i == 0 && (manager.HasMonitor(second.Metadata.MonitorId) || hc.KubernetesSnapshots()["binding_2"] == nil) {
+			t.Fatal("missing binding must have a named empty snapshot and no monitor")
+		}
+	}
+}
+
+type failingSource struct {
+	kubeeventsmanager.KubeEventsSource
+	err error
+}
+
+func (s failingSource) AddMonitor(*kubeeventsmanager.MonitorConfig) error { return s.err }
+
+func TestErrorsOutsideDiscovery(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{"list missing", apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "pod")},
+		{"forbidden", apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "pod", errors.New("denied"))},
+		{"timeout", context.DeadlineExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hc, cfg, mgr := newTestKubeController(t)
+			t.Cleanup(mgr.Stop)
+			hc.KubernetesController.WithKubeEventsManager(failingSource{mgr, test.err})
+			_, err := hc.EnableKubernetesBinding(t.Context(), cfg.OnKubernetesEvents[0].Monitor.Metadata.MonitorId)
+			if !errors.Is(err, test.err) || errors.Is(err, kubeeventsmanager.ErrKindNotFound) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if _, err = hc.EnableKubernetesBindings(); !errors.Is(err, test.err) {
+				t.Fatalf("bulk enable lost error: %v", err)
+			}
+		})
+	}
 }

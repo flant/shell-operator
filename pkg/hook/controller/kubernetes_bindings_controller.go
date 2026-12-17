@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -56,7 +57,8 @@ type kubernetesBindingsController struct {
 
 	logger *log.Logger
 
-	l sync.RWMutex
+	l        sync.RWMutex
+	deferred map[string]bool
 	// All hooks with 'kubernetes' bindings
 	BindingMonitorLinks map[string]*KubernetesBindingToMonitorLink
 }
@@ -100,33 +102,90 @@ func (c *kubernetesBindingsController) EnableKubernetesBindings() ([]BindingExec
 	res := make([]BindingExecutionInfo, 0)
 
 	for _, config := range c.KubernetesBindings {
-		monitorID := config.Monitor.Metadata.MonitorId
-
-		_, linked := c.getBindingMonitorLinksById(monitorID)
-		// Add the monitor when there is no link yet, or when the link exists but the
-		// monitor is gone — the latter is the state a Disable/Enable race leaves behind
-		// and, without repair here, every later snapshot read for this binding returns
-		// empty while the hook still "succeeds".
-		if !linked || !c.kubeEventsManager.HasMonitor(monitorID) {
-			if err := c.kubeEventsManager.AddMonitor(config.Monitor); err != nil {
-				return nil, fmt.Errorf("run monitor: %s", err)
-			}
-			c.setBindingMonitorLinks(monitorID, &KubernetesBindingToMonitorLink{
-				MonitorId:     monitorID,
-				BindingConfig: config,
-			})
-			// Start monitor's informers to fill the cache.
-			c.kubeEventsManager.StartMonitor(monitorID)
+		synchronizationInfo, err := c.enableBinding(context.Background(), config)
+		if err != nil {
+			return nil, err
 		}
-
-		synchronizationInfo := c.HandleEvent(context.TODO(), kemtypes.KubeEvent{
-			MonitorId: monitorID,
-			Type:      kemtypes.TypeSynchronization,
-		})
 		res = append(res, synchronizationInfo)
 	}
 
 	return res, nil
+}
+
+func (c *kubernetesBindingsController) enableBinding(ctx context.Context, config htypes.OnKubernetesEventConfig) (BindingExecutionInfo, error) {
+	monitorID := config.Monitor.Metadata.MonitorId
+
+	_, linked := c.getBindingMonitorLinksById(monitorID)
+	// Add the monitor when there is no link yet, or when the link exists but the
+	// monitor is gone — the latter is the state a Disable/Enable race leaves behind
+	// and, without repair here, every later snapshot read for this binding returns
+	// empty while the hook still "succeeds".
+	if !linked || !c.kubeEventsManager.HasMonitor(monitorID) {
+		if err := c.kubeEventsManager.AddMonitor(config.Monitor); err != nil {
+			return BindingExecutionInfo{}, fmt.Errorf("run monitor: %w", err)
+		}
+		c.setBindingMonitorLinks(monitorID, &KubernetesBindingToMonitorLink{
+			MonitorId:     monitorID,
+			BindingConfig: config,
+		})
+		// Start monitor's informers to fill the cache.
+		c.kubeEventsManager.StartMonitor(monitorID)
+	}
+
+	return c.HandleEvent(ctx, kemtypes.KubeEvent{
+		MonitorId: monitorID,
+		Type:      kemtypes.TypeSynchronization,
+	}), nil
+}
+
+// EnableKubernetesBinding starts one configured monitor and returns only its synchronization.
+// A missing kind keeps its named snapshot empty until the caller retries this binding.
+// The owner serializes enables and teardown, as for EnableKubernetesBindings.
+func (hc *HookController) EnableKubernetesBinding(ctx context.Context, monitorID string) (BindingExecutionInfo, error) {
+	c, ok := hc.KubernetesController.(*kubernetesBindingsController)
+	if !ok {
+		return BindingExecutionInfo{}, fmt.Errorf("no standard Kubernetes controller for monitor %q", monitorID)
+	}
+	for _, config := range c.KubernetesBindings {
+		if config.Monitor.Metadata.MonitorId != monitorID {
+			continue
+		}
+		var info BindingExecutionInfo
+		var err error
+		m := config.Monitor
+		if m.Kind != "" && m.NamespaceSelector != nil && m.NamespaceSelector.LabelSelector != nil {
+			if source, ok := c.kubeEventsManager.(interface {
+				CheckResource(*kubeeventsmanager.MonitorConfig) error
+			}); ok {
+				err = source.CheckResource(m)
+			}
+		}
+		if err == nil {
+			info, err = c.enableBinding(ctx, config)
+		}
+		if errors.Is(err, kubeeventsmanager.ErrKindNotFound) {
+			c.l.Lock()
+			if c.deferred == nil {
+				c.deferred = make(map[string]bool)
+			}
+			c.deferred[monitorID] = true
+			c.l.Unlock()
+		}
+		return info, err
+	}
+	return BindingExecutionInfo{}, fmt.Errorf("unknown monitor %q", monitorID)
+}
+
+// AllKubernetesBindingsDeferred reports whether every configured type is missing.
+// Hooks without Kubernetes bindings and monitors with empty caches remain runnable.
+func (hc *HookController) AllKubernetesBindingsDeferred() bool {
+	c, ok := hc.KubernetesController.(*kubernetesBindingsController)
+	if !ok {
+		return false
+	}
+	c.l.RLock()
+	defer c.l.RUnlock()
+	return len(c.deferred) > 0 && len(c.deferred) == len(c.KubernetesBindings)
 }
 
 func (c *kubernetesBindingsController) UpdateMonitor(monitorId string, kind, apiVersion string) error {
@@ -204,6 +263,7 @@ func (c *kubernetesBindingsController) DisableKubernetesBindings() {
 	for id := range c.BindingMonitorLinks {
 		ids = append(ids, id)
 	}
+	c.deferred = nil
 	c.BindingMonitorLinks = make(map[string]*KubernetesBindingToMonitorLink)
 	c.l.Unlock()
 
@@ -245,6 +305,7 @@ func (c *kubernetesBindingsController) getBindingMonitorLinksById(monitorId stri
 
 func (c *kubernetesBindingsController) setBindingMonitorLinks(monitorId string, link *KubernetesBindingToMonitorLink) {
 	c.l.Lock()
+	delete(c.deferred, monitorId)
 	c.BindingMonitorLinks[monitorId] = link
 	c.l.Unlock()
 }
@@ -289,6 +350,12 @@ func (c *kubernetesBindingsController) SnapshotsFor(bindingName string) []kemtyp
 	for _, binding := range c.KubernetesBindings {
 		if bindingName == binding.BindingName {
 			monitorID := binding.Monitor.Metadata.MonitorId
+			c.l.RLock()
+			waiting := c.deferred[monitorID]
+			c.l.RUnlock()
+			if waiting {
+				return []kemtypes.ObjectAndFilterResult{}
+			}
 			if c.kubeEventsManager.HasMonitor(monitorID) {
 				return c.kubeEventsManager.GetMonitor(monitorID).Snapshot()
 			}

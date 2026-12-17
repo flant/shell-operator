@@ -2,12 +2,16 @@ package kubeeventsmanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"runtime/trace"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/discovery/cached/memory"
 
 	"github.com/deckhouse/deckhouse/pkg/log"
 	metricsstorage "github.com/deckhouse/deckhouse/pkg/metrics-storage"
@@ -24,6 +28,31 @@ import (
 	"github.com/flant/shell-operator/pkg/metrics"
 	"github.com/flant/shell-operator/pkg/utils/measure"
 )
+
+// ErrKindNotFound is specific to resource discovery. A 404 from a list or watch
+// must not be interpreted as a missing type.
+var ErrKindNotFound = errors.New("kind absent from discovery")
+
+func discoverResource(client *klient.Client, cfg *MonitorConfig) (schema.GroupVersionResource, error) {
+	gvr, err := client.GroupVersionResource(cfg.ApiVersion, cfg.Kind)
+	if err == nil || cfg.ApiVersion == "" {
+		return gvr, err
+	}
+	if errors.Is(err, memory.ErrCacheNotFound) {
+		// A cache miss alone cannot distinguish absent APIs from failed requests.
+		_, freshErr := client.Discovery().ServerResourcesForGroupVersion(cfg.ApiVersion)
+		if freshErr == nil {
+			client.InvalidateDiscoveryCache()
+			gvr, err = client.GroupVersionResource(cfg.ApiVersion, cfg.Kind)
+		} else {
+			err = freshErr
+		}
+	}
+	if apierrors.IsNotFound(err) {
+		return gvr, fmt.Errorf("%w: %w", ErrKindNotFound, err)
+	}
+	return gvr, err
+}
 
 type resourceInformer struct {
 	id         string
@@ -122,7 +151,7 @@ func (ei *resourceInformer) createSharedInformer() error {
 		slog.String(pkg.LogKeyDebugName, ei.Monitor.Metadata.DebugName),
 		slog.String(pkg.LogKeyAPIVersion, ei.Monitor.ApiVersion),
 		slog.String(pkg.LogKeyKind, ei.Monitor.Kind))
-	if ei.GroupVersionResource, err = ei.KubeClient.GroupVersionResource(ei.Monitor.ApiVersion, ei.Monitor.Kind); err != nil {
+	if ei.GroupVersionResource, err = discoverResource(ei.KubeClient, ei.Monitor); err != nil {
 		return fmt.Errorf("%s: Cannot get GroupVersionResource info for apiVersion '%s' kind '%s' from api-server. Possibly CRD is not created before informers are started. Error was: %w", ei.Monitor.Metadata.DebugName, ei.Monitor.ApiVersion, ei.Monitor.Kind, err)
 	}
 	log.Debug("GVR for kind",
