@@ -230,7 +230,7 @@ kubernetes:
   "kind": "ds"
   ```
 
-- `executeHookOnEvent` — the list of events which led to a hook's execution. By default, all events are used to execute a hook: "Added", "Modified" and "Deleted". Docs: [Using API][changes-detection] [WatchEvent][watch-event]. Empty array can be used to prevent hook execution, it is useful when binding is used only to define a snapshot.
+- `executeHookOnEvent` — the list of events which led to a hook's execution. By default, all events are used to execute a hook: "Added", "Modified" and "Deleted". Docs: [Using API][changes-detection]. Empty array can be used to prevent hook execution, it is useful when binding is used only to define a snapshot.
 
 - `executeHookOnSynchronization` — if `false`, Shell-operator skips the hook execution with Synchronization binding context. See [binding context](#binding-context).
 
@@ -865,4 +865,4 @@ If the Shell-operator will receive a lot of events for the "all-pods-in-ns" bind
 [pods-example]: https://github.com/flant/shell-operator/tree/main/examples/101-monitor-pods
 [rbac]: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
 [startup-example]: https://github.com/flant/shell-operator/tree/main/examples/002-startup-python
-[watch-event]: https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.17/#watchevent-v1-meta
+[watch-event]: https://kubernetes.io/docs/reference/using-api/api-concepts/#efficient-detection-of-changes
