@@ -96,6 +96,13 @@ func (mgr *kubeEventsManager) WithObjectTransform(fn cache.TransformFunc) {
 	mgr.factoryStore.WithTransform(fn)
 }
 
+// CheckResource also covers bindings with a namespace label selector.
+// They may have no matching namespaces and thus never start a resource informer.
+func (mgr *kubeEventsManager) CheckResource(cfg *MonitorConfig) error {
+	_, err := discoverResource(mgr.KubeClient, cfg)
+	return err
+}
+
 // AddMonitor creates a monitor with informers and return a KubeEvent with existing objects.
 // TODO cleanup informers in case of error
 // TODO use Context to stop informers
