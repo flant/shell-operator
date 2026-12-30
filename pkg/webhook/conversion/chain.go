@@ -1,12 +1,16 @@
 package conversion
 
 import (
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/flant/shell-operator/pkg/utils/string_helper"
 )
 
+// ChainStorage holds conversion chains by CRD name. Use its methods for concurrent access.
 type ChainStorage struct {
+	mu     sync.RWMutex
 	Chains map[string]*Chain
 }
 
@@ -16,15 +20,21 @@ func NewChainStorage() *ChainStorage {
 	}
 }
 
+// Chain holds the rules and cached paths for one CRD. Use its methods for concurrent access.
 type Chain struct {
+	mu sync.RWMutex
+
 	// A cache of calculated paths. A key is an arbitrary path and value is a sequence of base paths.
 	PathsCache map[Rule][]Rule
 	// An index to search for base paths by given From and To.
 	BaseFromToIndex map[string]map[string]struct{}
 }
 
-// Access a Chain by CRD full name (e.g. crontab.stable.example.com)
-func (cs ChainStorage) Get(crdName string) *Chain {
+// Get returns or creates a Chain by CRD full name (e.g. crontab.stable.example.com).
+func (cs *ChainStorage) Get(crdName string) *Chain {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+
 	if _, ok := cs.Chains[crdName]; !ok {
 		cs.Chains[crdName] = &Chain{
 			PathsCache:      make(map[Rule][]Rule),
@@ -36,6 +46,9 @@ func (cs ChainStorage) Get(crdName string) *Chain {
 
 // Put adds a base path defined by Rule to a cache and updates a FromTo index.
 func (c *Chain) Put(rule Rule) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	// Save rule in cache as a base path.
 	c.PathsCache[rule] = []Rule{rule}
 	// Update from -> to index.
@@ -45,37 +58,41 @@ func (c *Chain) Put(rule Rule) {
 	c.BaseFromToIndex[rule.FromVersion][rule.ToVersion] = struct{}{}
 }
 
-// Calculations
-// FindConversionChain returns an array of ConverionsRules that should be
-func (cs ChainStorage) FindConversionChain(crdName string, rule Rule) []Rule {
-	chain, ok := cs.Chains[crdName]
-	if !ok {
+// FindConversionChain returns the conversion steps for rule, or nil if no path exists.
+func (cs *ChainStorage) FindConversionChain(crdName string, rule Rule) []Rule {
+	cs.mu.RLock()
+	chain := cs.Chains[crdName]
+	cs.mu.RUnlock()
+	if chain == nil || !chain.HasTargetVersion(rule.ToVersion) {
 		return nil
 	}
 
-	// Return if there is no path to a desired version, trimmed or full.
-	if !chain.HasTargetVersion(rule.ToVersion) {
-		return nil
+	if path := chain.SearchPathForRule(rule); len(path) > 0 {
+		return path
 	}
+
+	// Only one request per CRD may expand the cache. Recheck it after taking
+	// the write lock in case another request already found the path.
+	chain.mu.Lock()
+	defer chain.mu.Unlock()
 
 	for {
-		p := chain.SearchPathForRule(rule)
-		if len(p) > 0 {
-			return p
+		if path := chain.searchPathForRuleLocked(rule); len(path) > 0 {
+			return slices.Clone(path)
 		}
 
 		// A temporary map to fill the cache later with more calculated paths.
 		newPaths := map[Rule][]Rule{}
 
 		// Try only paths that starts from a similar FromVersion as in input rule.
-		for _, ruleToCheck := range chain.RulesWithSimilarFromVersion(rule) {
+		for _, ruleToCheck := range chain.rulesWithSimilarFromVersionLocked(rule) {
 			if ruleToCheck.ShortToVersion() == rule.ShortFromVersion() {
 				// Ignore loops.
 				continue
 			}
 
 			// toVersion in ruleIDToCheck is a new start. Get toVersions available starting from it.
-			for _, nextRule := range chain.NextRules(ruleToCheck.ToVersion) {
+			for _, nextRule := range chain.nextRulesLocked(ruleToCheck.ToVersion) {
 				newRule := Rule{
 					FromVersion: rule.FromVersion,
 					ToVersion:   nextRule.ToVersion,
@@ -86,16 +103,12 @@ func (cs ChainStorage) FindConversionChain(crdName string, rule Rule) []Rule {
 					continue
 				}
 
-				//nolint
-				newPath := append(chain.PathsCache[ruleToCheck], nextRule)
-
-				// This path is already discovered.
-				p := chain.SearchPathForRule(newRule)
-				if len(p) != 0 {
+				if len(chain.searchPathForRuleLocked(newRule)) > 0 {
 					continue
 				}
 
-				newPaths[newRule] = newPath
+				// Branches sharing a prefix must have independent backing arrays.
+				newPaths[newRule] = slices.Concat(chain.PathsCache[ruleToCheck], []Rule{nextRule})
 			}
 		}
 
@@ -113,8 +126,15 @@ func (cs ChainStorage) FindConversionChain(crdName string, rule Rule) []Rule {
 	return nil
 }
 
-// SearchPathForRule returns an array of base paths for an arbitrary rule.
-func (c Chain) SearchPathForRule(rule Rule) []Rule {
+// SearchPathForRule returns a copy of the cached path matching rule, or nil.
+func (c *Chain) SearchPathForRule(rule Rule) []Rule {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return slices.Clone(c.searchPathForRuleLocked(rule))
+}
+
+func (c *Chain) searchPathForRuleLocked(rule Rule) []Rule {
 	pathKeys := []Rule{}
 	for cachedPath := range c.PathsCache {
 		// Check for exact match.
@@ -177,8 +197,15 @@ func (c Chain) SearchPathForRule(rule Rule) []Rule {
 	return c.PathsCache[pathKeys[0]]
 }
 
-// RulesWithFromVersion returns all rules in PathsCache that has similar FromVersion as the input rule.
-func (c Chain) RulesWithSimilarFromVersion(rule Rule) []Rule {
+// RulesWithSimilarFromVersion returns all cached rules matching the input's FromVersion.
+func (c *Chain) RulesWithSimilarFromVersion(rule Rule) []Rule {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.rulesWithSimilarFromVersionLocked(rule)
+}
+
+func (c *Chain) rulesWithSimilarFromVersionLocked(rule Rule) []Rule {
 	rules := []Rule{}
 	for cachedPath := range c.PathsCache {
 		if VersionsMatched(cachedPath.FromVersion, rule.FromVersion) {
@@ -189,7 +216,14 @@ func (c Chain) RulesWithSimilarFromVersion(rule Rule) []Rule {
 }
 
 // NextRules finds all base paths in BaseFromToIndex that starts from an input version.
-func (c Chain) NextRules(fromVer string) []Rule {
+func (c *Chain) NextRules(fromVer string) []Rule {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.nextRulesLocked(fromVer)
+}
+
+func (c *Chain) nextRulesLocked(fromVer string) []Rule {
 	rules := []Rule{}
 	shortVer := string_helper.TrimGroup(fromVer)
 	for k := range c.BaseFromToIndex {
@@ -220,7 +254,10 @@ func (c Chain) NextRules(fromVer string) []Rule {
 }
 
 // HasTargetVersion returns true if there is a base path leading to an input version.
-func (c Chain) HasTargetVersion(target string) bool {
+func (c *Chain) HasTargetVersion(target string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
 	for fromVer := range c.BaseFromToIndex {
 		for toVer := range c.BaseFromToIndex[fromVer] {
 			if VersionsMatched(target, toVer) {
